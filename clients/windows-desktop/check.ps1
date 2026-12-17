@@ -18,21 +18,24 @@ try {
     if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Demo timed out' }
     if ($child.ExitCode -ne 0) { throw "Installed offline demo failed: $($child.ExitCode)" }
     Write-Host 'Installed application and owner-verified offline demo passed'
-    $gui = Start-Process $exe -PassThru
+    $gui = Start-Process $exe -ArgumentList '--ui-smoke-test' -PassThru
     try {
-        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
         do {
             Start-Sleep -Milliseconds 500
             $gui.Refresh()
-            if ($gui.HasExited) { throw "GUI exited unexpectedly" }
-        } until ($gui.MainWindowTitle -eq 'Freefall Desktop' -or [DateTime]::UtcNow -gt $deadline)
-        if ($gui.MainWindowTitle -ne 'Freefall Desktop') { throw 'GUI window missing' }
-        Write-Host 'Desktop window opened'
-    } finally {
-        if (!$gui.HasExited) {
-            $null = $gui.CloseMainWindow()
-            if (!$gui.WaitForExit(10000)) { $gui.Kill(); throw 'GUI did not close' }
+            if ($gui.HasExited) { throw "GUI exited unexpectedly ($($gui.ExitCode))" }
+        } until ($gui.MainWindowTitle -eq 'Freefall Desktop - ready' -or [DateTime]::UtcNow -gt $deadline)
+        if ($gui.MainWindowTitle -ne 'Freefall Desktop - ready') {
+            throw "Vue did not reach the native profile command. Title '$($gui.MainWindowTitle)', responding: $($gui.Responding)"
         }
+        Write-Host 'Desktop window opened and Vue reached the native credential store'
+        if (!$gui.CloseMainWindow()) { throw 'Window rejected the close request' }
+        if (!$gui.WaitForExit(20000)) { throw 'GUI did not close' }
+        if ($gui.ExitCode -ne 0) { throw "GUI exited with code $($gui.ExitCode)" }
+        Write-Host 'Desktop window closed normally'
+    } finally {
+        if (!$gui.HasExited) { $gui.Kill(); $gui.WaitForExit() }
     }
 } finally {
     Invoke-Installer '/x'

@@ -18,8 +18,16 @@ struct Job {
 type Active = Mutex<Option<Job>>;
 
 #[tauri::command]
-fn profile() -> Result<Option<Value>, String> {
-    Ok(settings::load()?.map(|p| p.public()))
+fn profile(window: tauri::WebviewWindow) -> Result<Option<Value>, String> {
+    let saved = settings::load()?.map(|p| p.public());
+    // An HWND can exist before WebView2 has even created the renderer.
+    // Signal readiness to the installer check only on Vue's first IPC call.
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--ui-smoke-test") {
+        window
+            .set_title("Freefall Desktop - ready")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(saved)
 }
 
 #[tauri::command]

@@ -49,25 +49,27 @@ $Stage = Join-Path $Out "stage"
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
-Write-Host "1/4 client (release)"
-# No build-machine paths in the binary: panic locations name the checkout
-# and the cargo registry (which holds the user name); map both to neutral names.
-# The C runtime is linked in (crt-static): a clean Windows has no Visual C++
-# runtime, and the v0.2.0 client, which needed VCRUNTIME140.dll, could not
-# start there. The CI runners have it installed, so only the import check
-# below catches that.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-$PreviousRustFlags = $env:RUSTFLAGS
-try {
-  $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-} finally {
-  $env:RUSTFLAGS = $PreviousRustFlags
+if (-not $StageOnly) {
+  Write-Host "1/4 client (release)"
+  # No build-machine paths in the binary: panic locations name the checkout
+  # and the cargo registry (which holds the user name); map both to neutral names.
+  # The C runtime is linked in (crt-static): a clean Windows has no Visual C++
+  # runtime, and the v0.2.0 client, which needed VCRUNTIME140.dll, could not
+  # start there. The CI runners have it installed, so only the import check
+  # below catches that.
+  $PreviousRustFlags = $env:RUSTFLAGS
+  try {
+    $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
+    cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  } finally {
+    $env:RUSTFLAGS = $PreviousRustFlags
+  }
+  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+  & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
+  if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
-& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
-if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"

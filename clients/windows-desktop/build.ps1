@@ -14,6 +14,8 @@ try {
     if ($LASTEXITCODE) { throw 'desktop module not packaged' }
     npm run tauri -- build --bundles msi --config src-tauri/installer.json -- --locked
     if ($LASTEXITCODE) { throw 'desktop build failed' }
+    python -I ../../scripts/ci/check_msi.py imports src-tauri/target/release/freefall-desktop.exe
+    if ($LASTEXITCODE) { throw 'desktop needs a Visual C++ runtime DLL' }
 } finally {
     Pop-Location
 }
