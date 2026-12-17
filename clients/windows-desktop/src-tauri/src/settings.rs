@@ -123,7 +123,10 @@ pub use vault::{load, save};
 mod vault {
     use super::Profile;
     use windows_sys::Win32::Security::Credentials::*;
+    #[cfg(not(test))]
     const TARGET: &str = "Freefall Desktop/model/v1\0";
+    #[cfg(test)]
+    const TARGET: &str = "Freefall Desktop/test-fixture/v1\0";
 
     pub fn load() -> Result<Option<Profile>, String> {
         let name: Vec<_> = TARGET.encode_utf16().collect();
@@ -147,6 +150,25 @@ mod vault {
             CredFree(ptr.cast());
             result.map(Some)
         }
+    }
+
+    #[test]
+    fn credential_round_trip() {
+        assert!(load().unwrap().is_none());
+        let original = Profile {
+            vendor: "openai-compatible".into(),
+            model: "视觉模型".into(),
+            url: "https://example.org/v1".into(),
+            key: "test-only".into(),
+        };
+        save(&original).unwrap();
+        let restored = load();
+        let name: Vec<_> = TARGET.encode_utf16().collect();
+        // Only the new test-only record, never the actual model.
+        assert_ne!(unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) }, 0);
+        let saved = restored.unwrap().unwrap();
+        assert_eq!(saved.key, original.key);
+        assert_eq!(saved.public(), original.public());
     }
 
     pub fn save(profile: &Profile) -> Result<(), String> {

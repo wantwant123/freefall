@@ -15,7 +15,7 @@ def desktop_config() -> Config:
     # Never mix the GUI endpoint with credentials/config from a user's CLI.
     spec = os.environ["FREEFALL_DESKTOP_MODEL"]
     vendor, model = split_spec(spec)
-    cfg = Config(provider=spec, decider="local", stt="off", confirmations=True)
+    cfg = Config(provider=spec, decider="local", stt="off", confirmations=True, app_notes=False, stt_language="zh")
     cfg.key_envs = {vendor: ["FREEFALL_DESKTOP_KEY"]}
     if spec != "fake:demo":
         if vendor not in ("openai", "openai-compatible", "openrouter", "anthropic", "gemini", "ollama", "deepseek"):
@@ -29,7 +29,7 @@ def desktop_config() -> Config:
 
 
 async def models(cfg: Config) -> list[str]:
-    import httpx
+    from .providers._http import client
 
     vendor, _ = split_spec(cfg.provider)
     key = cfg.api_key(vendor)
@@ -41,10 +41,10 @@ async def models(cfg: Config) -> list[str]:
             headers = {"x-goog-api-key": key}
         else:
             headers = {"Authorization": f"Bearer {key}"}
-    async with httpx.AsyncClient(timeout=12) as client:
-        response = await client.get(cfg.base_url(vendor) + "/models", headers=headers)
-        response.raise_for_status()
-        data = response.json()
+    base = cfg.base_url(vendor)
+    response = await client(base).get(base + "/models", headers=headers, timeout=12)
+    response.raise_for_status()
+    data = response.json()
     if vendor == "gemini":
         return sorted(row["name"].removeprefix("models/") for row in data["models"])
     return sorted(row["id"] for row in data["data"] if isinstance(row.get("id"), str))
@@ -63,7 +63,7 @@ async def probe(cfg: Config) -> bool:
     reply = ""
     async for chunk in provider.stream([Message("user", prompt)], images=[image], max_tokens=80):
         reply += chunk
-    return color in reply.lower()
+    return color == reply.strip().lower().strip(".!。")
 
 
 async def check(action: str) -> dict:
@@ -98,6 +98,7 @@ def main() -> None:
         if len(os.environ.get("FREEFALL_OWNER_TOKEN", "")) < 32:
             raise ValueError("missing launcher")
         exit_with_app()
+
         # One task per child. No separate MCP control port or token file.
         async def serve_desktop():
             hub = Hub(desktop_config(), owner_token=take_owner_token())

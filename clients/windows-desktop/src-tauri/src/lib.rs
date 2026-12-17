@@ -104,6 +104,16 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             }
         }))
         .manage(Active::default())
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                stop(webview.state::<Active>());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                stop(window.state::<Active>());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             profile,
             save_profile,

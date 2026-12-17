@@ -9,12 +9,25 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{
-      "title": "Freefall Desktop", "width": 1080, "height": 740, "minWidth": 820, "minHeight": 610, "center": true
-    }],
+    "windows": [
+      {
+        "title": "Freefall Desktop",
+        "width": 1080,
+        "height": 740,
+        "minWidth": 820,
+        "minHeight": 610,
+        "center": true
+      }
+    ],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
-      "capabilities": [{"identifier":"main-window","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}]
+      "capabilities": [
+        {
+          "identifier": "main-window",
+          "windows": ["main"],
+          "permissions": []
+        }
+      ]
     }
   },
   "bundle": {
@@ -22,8 +35,8 @@
     "targets": ["msi"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "windows": {
-      "webviewInstallMode": {"type": "downloadBootstrapper", "silent": true},
-      "wix": {"language": "zh-CN", "upgradeCode": "E4BB0641-7C52-47FD-B113-131BC306BD4D"}
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "wix": { "language": "zh-CN", "upgradeCode": "E4BB0641-7C52-47FD-B113-131BC306BD4D" }
     }
   }
 }

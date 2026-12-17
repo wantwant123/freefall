@@ -29,10 +29,18 @@ jobs:
         shell: pwsh
         run: |
           $env:FREEFALL_TEST_PYTHON = (Resolve-Path 'clients/windows-desktop/src-tauri/runtime/brain/python/python.exe').Path
-          cargo test --locked --manifest-path clients/windows-desktop/src-tauri/Cargo.toml --lib -- --include-ignored
+          & $env:FREEFALL_TEST_PYTHON -I -B tests/test_windows_desktop.py
+          if ($LASTEXITCODE) { throw 'Model tests failed' }
+          cargo test --release --features custom-protocol --locked --manifest-path clients/windows-desktop/src-tauri/Cargo.toml --lib -- --include-ignored
           if ($LASTEXITCODE) { throw 'Desktop tests failed' }
           $env:FREEFALL_PYTHON = $env:FREEFALL_TEST_PYTHON
           cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-windows --lib
+          if ($LASTEXITCODE) { throw 'Client tests failed' }
+          $env:FREEFALL_WINDOWS_E2E = "1"
+          foreach ($case in @('private_background_session_types_and_presses_through_ui_automation', 'the_hooks_see_the_users_escape_twice_and_ignore_the_agents')) {
+            cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --exact $case --test-threads=1
+            if ($LASTEXITCODE) { throw "Windows fixture failed: $case" }
+          }
       - name: Install, run offline demo and uninstall
         shell: pwsh
         run: ./clients/windows-desktop/check.ps1

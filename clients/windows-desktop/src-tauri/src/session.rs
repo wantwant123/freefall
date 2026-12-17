@@ -93,12 +93,37 @@ impl Control {
     }
 }
 
+// The windowing runtime owns the GUI thread and process DPI awareness.
+// Balance every task's COM initialization on its blocking worker, after the
+// capture and accessibility objects have been dropped.
+#[cfg(windows)]
+struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(windows)]
+impl Apartment {
+    fn enter() -> Result<Self, String> {
+        use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: no reserved data, called only on the session worker.
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        if hr < 0 {
+            return Err(format!("无法初始化 Windows 自动化服务 ({hr:#x})"));
+        }
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+#[cfg(windows)]
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: this guard is not Send and initialization succeeded.
+        unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+    }
+}
+
 type Sources = (Backends, Option<UserMonitor>);
 
 #[cfg(windows)]
 fn sources(target: Option<TargetBinding>, background: bool) -> Result<Sources, String> {
     use freefall_windows::win;
-    win::init()?;
     let backends = win::backends(target, background)?;
     let monitor = win::monitor::Monitor::start().map_err(|_| "无法监听紧急停止快捷键，任务未启动")?;
     Ok((backends, Some(Box::new(move || monitor.drain()))))
@@ -152,6 +177,8 @@ pub fn run(
                 .ok_or("应用已关闭、最小化或重新启动，请重新选择")
         })
         .transpose()?;
+    #[cfg(windows)]
+    let _apartment = if request.demo { None } else { Some(Apartment::enter()?) };
     let (backends, monitor) = if request.demo {
         (fakes::backends(None).0, None)
     } else {
@@ -248,6 +275,7 @@ pub fn run(
     let start = Instant::now();
     let mut last_frame = start;
     let mut lines = std::collections::HashMap::new();
+    let mut task_id = None;
     while start.elapsed() < Duration::from_secs(180) {
         poll(&mut client)?;
         let event = client.pump(Duration::from_millis(75))?;
@@ -273,8 +301,24 @@ pub fn run(
             }
             Some(BrainEvent::Say(s)) => emit(json!({"kind":"say","text":s.text}))?,
             Some(BrainEvent::Error(e)) => return Err(format!("{} · {}", e.code, e.message)),
-            Some(BrainEvent::TaskUpdated(t)) if t.state == "done" => return Ok(()),
-            Some(BrainEvent::TaskUpdated(t)) if t.state == "stopped" => return Err("服务已终止任务".into()),
+            Some(BrainEvent::TaskUpdated(t)) if t.origin.as_deref() != Some("model") => {
+                if task_id.get_or_insert_with(|| t.task_id.clone()) != &t.task_id {
+                    continue;
+                }
+                if t.state == "stopped" {
+                    return Err("服务已终止任务".into());
+                }
+                if t.state == "done" {
+                    if let Some(summary) = t.notes.last()
+                        && !summary.is_empty()
+                        && !matches!(summary.as_str(), "asked" | "done")
+                        && client.said.last() != Some(summary)
+                    {
+                        emit(json!({"kind":"say","text":summary}))?;
+                    }
+                    return Ok(());
+                }
+            }
             _ => {}
         }
         if last_frame.elapsed() >= Duration::from_secs(1) {

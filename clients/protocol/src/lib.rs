@@ -425,6 +425,11 @@ pub struct AxQuery {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
+    // The final note includes the planner's answer even without a "say" line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub task_id: Value,
     pub state: String,
     pub title: String,

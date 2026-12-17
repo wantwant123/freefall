@@ -18,6 +18,22 @@ try {
     if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Demo timed out' }
     if ($child.ExitCode -ne 0) { throw "Installed offline demo failed: $($child.ExitCode)" }
     Write-Host 'Installed application and owner-verified offline demo passed'
+    $gui = Start-Process $exe -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            Start-Sleep -Milliseconds 500
+            $gui.Refresh()
+            if ($gui.HasExited) { throw "GUI exited unexpectedly" }
+        } until ($gui.MainWindowTitle -eq 'Freefall Desktop' -or [DateTime]::UtcNow -gt $deadline)
+        if ($gui.MainWindowTitle -ne 'Freefall Desktop') { throw 'GUI window missing' }
+        Write-Host 'Desktop window opened'
+    } finally {
+        if (!$gui.HasExited) {
+            $null = $gui.CloseMainWindow()
+            if (!$gui.WaitForExit(10000)) { $gui.Kill(); throw 'GUI did not close' }
+        }
+    }
 } finally {
     Invoke-Installer '/x'
 }
