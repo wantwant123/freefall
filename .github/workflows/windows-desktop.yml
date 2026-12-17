@@ -1,0 +1,44 @@
+name: Windows Desktop
+on:
+  push:
+    branches: [windows-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Build Chinese desktop installer
+        shell: pwsh
+        run: ./clients/windows-desktop/build.ps1
+      - name: Test client and desktop
+        shell: pwsh
+        run: |
+          $env:FREEFALL_TEST_PYTHON = (Resolve-Path 'clients/windows-desktop/src-tauri/runtime/brain/python/python.exe').Path
+          cargo test --locked --manifest-path clients/windows-desktop/src-tauri/Cargo.toml --lib -- --include-ignored
+          if ($LASTEXITCODE) { throw 'Desktop tests failed' }
+          $env:FREEFALL_PYTHON = $env:FREEFALL_TEST_PYTHON
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-windows --lib
+      - name: Install, run offline demo and uninstall
+        shell: pwsh
+        run: ./clients/windows-desktop/check.ps1
+      - name: Upload installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Freefall-Desktop-x64
+          path: clients/windows-desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error

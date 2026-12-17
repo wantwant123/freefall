@@ -1,0 +1,151 @@
+mod session;
+mod settings;
+
+use serde_json::{Value, json};
+use session::{Control, Request, run};
+use settings::Profile;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Sender, channel},
+};
+use tauri::{Manager, State, ipc::Channel};
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    reply: Sender<(String, bool)>,
+}
+type Active = Mutex<Option<Job>>;
+
+#[tauri::command]
+fn profile() -> Result<Option<Value>, String> {
+    Ok(settings::load()?.map(|p| p.public()))
+}
+
+#[tauri::command]
+fn save_profile(profile: Profile, reuse: bool) -> Result<Value, String> {
+    let profile = profile.resolve(reuse, false)?;
+    settings::save(&profile)?;
+    Ok(profile.public())
+}
+
+#[tauri::command]
+async fn check_model(profile: Profile, reuse: bool, listing: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = profile.resolve(reuse, listing)?;
+        let output = p
+            .command(if listing { "models" } else { "probe" })?
+            .output()
+            .map_err(|_| "服务启动失败")?;
+        if !output.status.success() {
+            return Err("内置模型检查未能启动，请检查安装文件。".to_string());
+        }
+        serde_json::from_slice(&output.stdout).map_err(|_| "未收到有效的检测结果".into())
+    })
+    .await
+    .map_err(|_| "无法运行检测")?
+}
+
+#[tauri::command]
+fn applications() -> Vec<session::App> {
+    session::apps()
+}
+
+#[tauri::command]
+fn stop(active: State<'_, Active>) {
+    if let Some(job) = active.lock().unwrap().as_ref() {
+        job.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+fn answer(active: State<'_, Active>, id: String, allow: bool) {
+    if let Some(job) = active.lock().unwrap().as_ref() {
+        let _ = job.reply.send((id, allow));
+    }
+}
+
+#[tauri::command]
+async fn start(active: State<'_, Active>, request: Request, events: Channel<Value>) -> Result<(), String> {
+    let p = if request.demo {
+        Profile::demo()
+    } else {
+        settings::load()?.ok_or("请先配置模型")?.resolve(false, false)?
+    };
+    let (reply, replies) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = active.lock().unwrap();
+        if slot.is_some() {
+            return Err("已有任务正在运行".into());
+        }
+        *slot = Some(Job {
+            cancel: cancel.clone(),
+            reply,
+        });
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        run(p, request, Control { cancel, replies }, |v| {
+            events.send(v).map_err(|_| "已失去界面连接".into())
+        })
+    })
+    .await;
+    *active.lock().unwrap() = None;
+    result.map_err(|_| "任务线程异常退出")?
+}
+
+pub fn builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .manage(Active::default())
+        .invoke_handler(tauri::generate_handler![
+            profile,
+            save_profile,
+            applications,
+            check_model,
+            start,
+            stop,
+            answer
+        ])
+}
+
+/// Installed-package smoke test. No credentials, user windows or input devices.
+pub fn smoke() -> Result<(), String> {
+    let (_tx, replies) = channel();
+    let req = Request {
+        text: "demo".into(),
+        demo: true,
+        background: false,
+        target: None,
+    };
+    let mut seen = Vec::new();
+    let events = Mutex::new(&mut seen);
+    run(
+        Profile::demo(),
+        req,
+        Control {
+            cancel: Default::default(),
+            replies,
+        },
+        |v| {
+            events.lock().unwrap().push(v);
+            Ok(())
+        },
+    )?;
+    if !seen.iter().any(|v| v["kind"] == "action" && v["ok"] == json!(true)) {
+        return Err("no demo action".into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the brain in FREEFALL_TEST_PYTHON"]
+fn offline_demo() {
+    smoke().unwrap();
+}

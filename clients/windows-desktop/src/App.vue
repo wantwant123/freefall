@@ -1,0 +1,190 @@
+<script setup lang="ts">
+import {computed,nextTick,onMounted,onUnmounted,ref} from 'vue'
+import {Channel,invoke,isTauri} from '@tauri-apps/api/core'
+import {Plus, Settings2, Play, MessageSquare, ChevronDown, ArrowUp, Monitor, Square, History, ShieldCheck, Layers, RefreshCw, X, AppWindow, CircleCheck, CircleAlert, ScanText, FilePenLine, ListChecks, LoaderCircle, Trash2, CircleHelp, LockKeyhole, Check} from 'lucide-vue-next'
+import type {Confirm, Event, Profile, Target, Task} from './model'
+import Settings from './Settings.vue'
+import Landscape from './Landscape.vue'
+import mark from './mark.svg'
+
+const native=isTauri()
+const current=ref<Profile>(), settings=ref(false), picker=ref(false), help=ref(false)
+const targets=ref<Target[]>([]), selected=ref<Target>(), screen=ref(false)
+const scope=computed(()=>selected.value?.name??(screen.value?'主显示器':'选择应用'))
+const busy=ref(false),stopping=ref(false),background=ref(false),notice=ref(''),input=ref('')
+const tasks=ref<Task[]>([]), task=ref<Task>(), dialog=ref<Confirm>(),seconds=ref(0)
+const transcript=ref<HTMLElement>(), field=ref<HTMLTextAreaElement>()
+let timer:number|undefined
+const examples=[
+  {icon:ScanText,title:'提取文字',text:'提取当前应用画面中的文字，按阅读顺序整理。'},
+  {icon:ListChecks,title:'梳理重点',text:'总结当前应用里显示的内容，列出三个关键点。'},
+  {icon:FilePenLine,title:'填写内容',text:'在选定应用的输入框中填写“会议时间待确认”，不要发送。'},
+]
+onMounted(async()=>{
+  if(native)try{current.value=await invoke<Profile>('profile')}catch(e){notice.value=String(e)}
+})
+onUnmounted(()=>clearInterval(timer))
+function reset(){
+  task.value=undefined;input.value='';notice.value='';background.value=false
+  screen.value=false;selected.value=undefined
+  nextTick(()=>field.value?.focus())
+}
+function save(p:Profile){
+  current.value=p;settings.value=false;notice.value=''
+  nextTick(()=>field.value?.focus())
+}
+function choose(item?:Target){
+  selected.value=item;screen.value=!item;picker.value=false
+  if(!item)background.value=false
+}
+async function refresh(){
+  picker.value=true
+  if(!native)return
+  try{targets.value=await invoke<Target[]>('applications')}catch(e){notice.value=String(e);picker.value=false}
+}
+async function answer(allow:boolean){
+  if(!dialog.value)return
+  const id=dialog.value.id
+  dialog.value=undefined
+  clearInterval(timer)
+  await invoke('answer',{id,allow})
+}
+async function stop(){
+  stopping.value=true
+  try{await invoke('stop')}catch(e){notice.value=String(e);stopping.value=false}
+}
+function scroll(){
+  nextTick(()=>{if(transcript.value) transcript.value.scrollTop=transcript.value.scrollHeight})
+}
+async function run(demo=false){
+  if(busy.value)return
+  notice.value=''
+  if(!demo){
+    if(!current.value){settings.value=true;return}
+    if(!input.value.trim()){field.value?.focus();return}
+    if(!selected.value&&!screen.value){await refresh();return}
+  }
+  if(!native){notice.value='浏览器仅用于预览界面，请在 Windows 客户端中运行。';return}
+  const text=demo?'离线演示 · 模拟点击与输入':input.value.trim()
+  busy.value=true;stopping.value=false
+  const backgroundRun=!demo&&background.value
+  tasks.value.unshift({text,scope:demo?'演示桌面':scope.value,demo,background:backgroundRun,steps:[],result:'',failed:false})
+  tasks.value.length=Math.min(tasks.value.length,30)
+  const entry=tasks.value[0]
+  task.value=entry
+  if(!demo)input.value=''
+  const events=new Channel<Event>()
+  events.onmessage=(e)=>{
+    if(!busy.value||task.value!==entry)return
+    if(e.kind==='confirm'){
+      dialog.value=e
+      seconds.value=Math.ceil(e.seconds)
+      clearInterval(timer)
+      timer=window.setInterval(()=>{seconds.value=Math.max(0,seconds.value-1)},1000)
+    }else if(e.kind==='dismiss'){
+      dialog.value=undefined;clearInterval(timer)
+    }else{
+      entry.steps.push(e);scroll()
+    }
+  }
+  try{
+    await invoke('start',{request:{text,demo,background:backgroundRun,target:demo?null:selected.value?.id??null},events})
+    entry.failed=entry.steps.some(s=>s.ok===false)
+    entry.result=entry.failed?'任务已结束，部分操作未成功':backgroundRun?'任务已结束，请核对目标应用':'模拟完成，没有执行实际操作'
+  }catch(e){entry.result=String(e);entry.failed=true}
+  finally{busy.value=false;dialog.value=undefined;clearInterval(timer);background.value=false;scroll()}
+}
+function send(e:KeyboardEvent){
+  if(e.isComposing||e.shiftKey||e.key!=='Enter')return
+  e.preventDefault();run()
+}
+</script>
+
+<template>
+  <aside>
+    <div class="brand"><img :src="mark" alt="">Freefall</div>
+    <button class="primary new" @click="reset" :disabled="busy"><Plus/>新建任务</button>
+    <button class="nav" @click="run(true)" :disabled="busy"><Play/>离线演示</button>
+    <div class="between recent"><span>本次会话</span><button v-if="tasks.length" class="icon" aria-label="清空会话记录" :disabled="busy" @click="tasks=[];reset()"><Trash2/></button></div>
+    <nav>
+      <div v-if="!tasks.length" class="empty"><History/>暂无任务记录</div>
+      <button v-for="(item,i) in tasks" :key="i" class="nav" :class="{active:item===task}" :disabled="busy" @click="task=item"><MessageSquare/><span>{{item.text}}</span></button>
+    </nav>
+    <div class="bottom">
+      <button class="nav" @click="help=true" :disabled="busy"><CircleHelp/>使用帮助</button>
+      <button class="nav" @click="settings=true" :disabled="busy"><Settings2/>模型设置</button>
+    </div>
+  </aside>
+  <main>
+    <header class="top">
+      <button class="model" @click="settings=true" :disabled="busy"><Layers/><span>{{current?.model||'连接模型'}}</span><ChevronDown/></button>
+      <div class="status" :class="{running:busy}"><i/>{{!native?'界面预览':busy?(dialog?'等待确认':'任务运行中'):'未共享屏幕'}}</div>
+    </header>
+    <div class="workspace" :class="{thread:task}">
+      <div v-if="!task" class="intro">
+        <Landscape/>
+        <h1>{{current?'今天，想完成什么？':'欢迎使用 Freefall'}}</h1>
+        <p>{{current?'选择一个应用，告诉我你想做什么。':'连接视觉模型，或先体验一次无需密钥的离线演示。'}}</p>
+        <div v-if="!current" class="welcome">
+          <button class="primary" @click="settings=true"><Settings2/>配置模型</button>
+          <button class="outline" @click="run(true)"><Play/>试用离线演示</button>
+        </div>
+      </div>
+      <div v-else class="transcript" ref="transcript" aria-live="polite">
+        <div class="question">{{task.text}}</div>
+        <div class="caption"><img :src="mark" alt="">Freefall <small>{{task.scope}} · {{task.background?'后台执行':'模拟执行'}}</small></div>
+        <div v-for="(s,i) in task.steps" :key="i" class="line" :class="{error:s.ok===false,say:s.kind==='say'}">
+          <CircleAlert v-if="s.ok===false"/><Check v-else-if="s.kind!=='say'"/>
+          <span>{{s.text}}<small v-if="s.error"> · {{s.error}}</small></span>
+        </div>
+        <div class="line" v-if="busy"><LoaderCircle class="spin"/>{{stopping?'正在停止':dialog?'等待你的确认':'处理中…'}}</div>
+        <div v-else class="line result" :class="{error:task.failed}"><CircleAlert v-if="task.failed"/><CircleCheck v-else/>{{task.result}}</div>
+        <button v-if="!busy&&!task.demo" class="outline again" @click="input=task.text;field?.focus()">修改后再试</button>
+      </div>
+      <div v-if="notice" class="feedback error" role="alert">{{notice}}</div>
+      <div class="composer">
+        <textarea ref="field" v-model="input" :disabled="busy" maxlength="4000" aria-label="任务内容" placeholder="描述任务，例如「把当前页面整理成三条要点」" @keydown="send"/>
+        <div class="between">
+          <div class="inline">
+            <button class="chip" :disabled="busy" @click="refresh"><Monitor/><span>{{scope}}</span><ChevronDown/></button>
+            <label class="chip" :class="{live:background}"><ShieldCheck/>
+              <select aria-label="执行模式" v-model="background" :disabled="busy"><option :value="false">模拟执行</option><option :value="true" :disabled="!selected">后台执行{{selected?'':'（先选应用）'}}</option></select><ChevronDown/>
+            </label>
+          </div>
+          <button v-if="busy" class="stop" :disabled="stopping" @click="stop"><Square/>停止</button>
+          <button v-else class="primary send" aria-label="发送任务" :disabled="!input.trim()" @click="run()"><ArrowUp/></button>
+        </div>
+      </div>
+      <div class="examples" v-if="!task&&current"><button v-for="e in examples" :key="e.title" @click="input=e.text;field?.focus()"><component :is="e.icon"/>{{e.title}}</button></div>
+      <div class="footnote">{{busy?'连续按两次 Esc 可停止真实任务，管理员窗口前请使用停止按钮。':background?'后台执行会修改目标应用，敏感操作需确认。':'模拟执行也会共享所选画面，确认前不会发送。'}}</div>
+    </div>
+  </main>
+  <Settings v-if="settings" :current="current" @close="settings=false" @saved="save"/>
+  <div class="veil" v-if="picker" @click.self="picker=false" @keydown.esc="picker=false">
+    <section class="modal" role="dialog" aria-label="选择应用">
+      <header><h2>选择共享范围</h2><div class="inline"><button class="icon" @click="refresh" aria-label="刷新应用"><RefreshCw/></button><button class="icon" @click="picker=false" aria-label="关闭"><X/></button></div></header>
+      <p>同一进程在目标显示器上的可见窗口将一并共享。请先还原最小化的应用。</p>
+      <div class="choices">
+        <button v-for="app in targets" :key="app.id" @click="choose(app)"><AppWindow/><span>{{app.title}}<small>{{app.name}} · PID {{app.id.split('-')[0]}}</small></span><Check v-if="app.id===selected?.id"/></button>
+        <p v-if="!targets.length">未找到可用应用，请打开目标窗口后刷新。</p>
+      </div>
+      <button class="nav screen" @click="choose()"><Monitor/>整个主显示器 <small>仅模拟执行</small></button>
+    </section>
+  </div>
+  <div class="veil" v-if="dialog">
+    <section class="modal" role="alertdialog" aria-modal="true" aria-label="任务确认">
+      <header><h2>{{dialog.share?'确认共享范围':'允许这次操作？'}}</h2><LockKeyhole/></header>
+      <p class="summary">{{dialog.text}}</p>
+      <div class="feedback">{{seconds}} 秒后自动拒绝。可连续按两次 Esc 停止任务。</div>
+      <footer><button class="outline" @click="stop">停止任务</button><button class="outline" @click="answer(false)">拒绝</button><button class="primary" :disabled="!seconds" @click="answer(true)">{{dialog.share?'同意并开始':'仅允许这次'}}</button></footer>
+    </section>
+  </div>
+  <div class="veil" v-if="help" @click.self="help=false">
+    <section class="modal"><header><h2>开始使用</h2><button class="icon" @click="help=false" aria-label="关闭"><X/></button></header>
+      <h3>先试一试</h3><p>离线演示使用内置样例，不需要密钥，也不读取屏幕。使用真实任务时，先配置模型并测试连接。</p>
+      <h3>选择应用与模式</h3><p>模拟执行只展示计划。后台执行可在指定应用中点击或输入，部分窗口和组合键暂不支持。每次任务都会重新确认共享范围。</p>
+      <h3>随时停止</h3><p>点击停止，或在普通权限窗口中连按两次 Esc。管理员窗口可能收不到快捷键。停止不会撤销已执行的操作。</p>
+      <p>任务记录仅保留在当前界面会话中。已保存的模型可在 Windows 凭据管理器中删除，名称为 Freefall Desktop/model/v1。</p>
+    </section>
+  </div>
+</template>

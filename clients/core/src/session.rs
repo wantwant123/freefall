@@ -144,6 +144,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pending: Option<(String, Instant)>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +177,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            cancelled: None,
+            pending: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -426,6 +430,10 @@ impl<T: Transport> Client<T> {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
+            BrainEvent::ConfirmRequest(r) if self.cancelled.is_some() && !self.stopped && self.pending.is_none() => {
+                let timeout = Duration::from_secs_f64(r.countdown_s.clamp(0.0, 30.0));
+                self.pending = Some((r.confirm_id.clone(), Instant::now() + timeout));
+            }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
@@ -465,9 +473,43 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// The desktop event loop keeps polling for user stops while a dialog is open.
+    /// Headless clients retain their immediate policy.
+    pub fn enable_dialogs(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancelled = Some(cancelled);
+    }
+
+    pub fn reply_dialog(&mut self, id: &str, allow: bool) -> Result<bool, String> {
+        let Some((pending, deadline)) = &self.pending else {
+            return Ok(false);
+        };
+        if pending != id {
+            return Ok(false);
+        }
+        let approved = allow && !self.stopped && Instant::now() < *deadline;
+        self.pending = None;
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.into(),
+                approved,
+            },
+        )?;
+        Ok(approved)
+    }
+
+    pub fn dialog_expired(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+    }
+
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
@@ -614,6 +656,14 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.stop()?;
+            return Ok(Decision::KillAll);
+        }
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -727,6 +777,17 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
+        self.apply_decision(d)
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        if !self.stopped {
+            self.apply_decision(Decision::KillAll)?;
+        }
+        Ok(())
+    }
+
+    fn apply_decision(&mut self, d: Decision) -> Result<Decision, String> {
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,
@@ -806,5 +867,55 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use crate::{fakes, transport::mem_pair};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn request(seconds: f64) -> BrainEvent {
+        BrainEvent::ConfirmRequest(ConfirmRequest {
+            confirm_id: "abc".into(),
+            cmd_id: None,
+            summary: "submit".into(),
+            countdown_s: seconds,
+        })
+    }
+
+    #[test]
+    fn desktop_answers_only_the_pending_request_once() {
+        let (wire, mut receiver) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("desktop"), wire, fakes::backends(None).0);
+        client.enable_dialogs(Arc::new(AtomicBool::new(false)));
+        client.handle(&request(20.0)).unwrap();
+        assert!(!client.reply_dialog("old", true).unwrap());
+        assert!(receiver.recv(Duration::ZERO).unwrap().is_none());
+        assert!(client.reply_dialog("abc", true).unwrap());
+        assert!(!client.reply_dialog("abc", true).unwrap());
+        let Some(Incoming::Text(reply)) = receiver.recv(Duration::ZERO).unwrap() else {
+            panic!()
+        };
+        assert!(reply.contains("\"approved\":true"));
+        client.handle(&request(0.0)).unwrap();
+        assert!(client.dialog_expired());
+        assert!(!client.reply_dialog("abc", true).unwrap());
+    }
+
+    #[test]
+    fn desktop_stop_prevents_approval() {
+        let (wire, _receiver) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("desktop"), wire, fakes::backends(None).0);
+        let stop = Arc::new(AtomicBool::new(false));
+        client.enable_dialogs(stop.clone());
+        client.handle(&request(20.0)).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(client.poll_user().unwrap(), Decision::KillAll);
+        assert!(!client.reply_dialog("abc", true).unwrap());
     }
 }

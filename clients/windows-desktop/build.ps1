@@ -1,0 +1,19 @@
+# Build the GUI installer with the same verified runtime as the CLI package.
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    npm ci
+    if ($LASTEXITCODE) { throw 'npm ci failed' }
+    & ../windows/packaging/build-msi.ps1 -StageOnly -HostPython python
+    $runtime = Join-Path $PSScriptRoot 'src-tauri/runtime'
+    if (Test-Path $runtime) { Remove-Item -LiteralPath $runtime -Recurse -Force }
+    New-Item -ItemType Directory $runtime | Out-Null
+    Copy-Item ../windows/packaging/out/stage/brain $runtime -Recurse
+    Copy-Item ../../LICENSE "$runtime/LICENSE.txt"
+    & "$runtime/brain/python/python.exe" -I -B -c "import freefall.desktop, freefall.server"
+    if ($LASTEXITCODE) { throw 'desktop module not packaged' }
+    npm run tauri -- build --bundles msi --config src-tauri/installer.json -- --locked
+    if ($LASTEXITCODE) { throw 'desktop build failed' }
+} finally {
+    Pop-Location
+}
