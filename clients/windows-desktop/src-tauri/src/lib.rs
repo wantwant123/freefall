@@ -1,5 +1,7 @@
 mod session;
 mod settings;
+mod shell;
+use shell::Status;
 
 use serde_json::{Value, json};
 use session::{Control, Request, run};
@@ -74,7 +76,12 @@ fn answer(active: State<'_, Active>, id: String, allow: bool) {
 }
 
 #[tauri::command]
-async fn start(active: State<'_, Active>, request: Request, events: Channel<Value>) -> Result<(), String> {
+async fn start(
+    app: tauri::AppHandle,
+    active: State<'_, Active>,
+    request: Request,
+    events: Channel<Value>,
+) -> Result<(), String> {
     let p = if request.demo {
         Profile::demo()
     } else {
@@ -92,25 +99,40 @@ async fn start(active: State<'_, Active>, request: Request, events: Channel<Valu
             reply,
         });
     }
+    shell::status(&app, Status::Running);
+    let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         run(p, request, Control { cancel, replies }, |v| {
+            match v["kind"].as_str() {
+                Some("confirm") => shell::status(&handle, Status::Confirm),
+                Some("dismiss") => shell::status(&handle, Status::Running),
+                _ => {}
+            }
             events.send(v).map_err(|_| "已失去界面连接".into())
         })
     })
     .await;
     *active.lock().unwrap() = None;
+    shell::status(&app, Status::Idle);
     result.map_err(|_| "任务线程异常退出")?
 }
 
 pub fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            shell::activate(app, args.get(1).map(String::as_str));
         }))
+        .manage(Mutex::new(shell::Layout::default()))
+        .setup(|app| {
+            // Without a tray, leave the window closable and never hide it.
+            if let Err(err) = shell::install(app.handle()) {
+                eprintln!("Tray unavailable: {err}");
+            }
+            if std::env::args_os().nth(1).is_some_and(|s| s == "--floating") {
+                shell::activate(app.handle(), Some("--floating"));
+            }
+            Ok(())
+        })
         .manage(Active::default())
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
@@ -118,11 +140,15 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             }
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 stop(window.state::<Active>());
+                if shell::hide(window.app_handle()) {
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            shell::window_action,
             profile,
             save_profile,
             applications,

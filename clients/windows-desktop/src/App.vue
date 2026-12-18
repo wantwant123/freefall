@@ -2,6 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import {
+  PictureInPicture2,
+  GripVertical,
+  Expand,
+  PanelBottomClose,
+  Minus,
   Plus,
   Settings2,
   Play,
@@ -68,6 +73,21 @@ onMounted(async () => {
 })
 onUnmounted(() => clearInterval(timer))
 const overlay = computed(() => !!(dialog.value || settings.value || picker.value || help.value))
+async function windowAction(action: 'main' | 'float' | 'hide' | 'drag') {
+  if (!native) {
+    if (action !== 'drag') notice.value = '窗口与托盘操作请在 Windows 客户端中使用。'
+    return
+  }
+  try {
+    await invoke('window_action', { action })
+  } catch (e) {
+    notice.value = String(e)
+  }
+}
+async function openSettings() {
+  if (window.matchMedia('(max-width: 640px)').matches) await windowAction('main')
+  settings.value = true
+}
 function fill(text: string) {
   input.value = text
   field.value?.focus()
@@ -133,7 +153,7 @@ async function run(demo = false) {
   notice.value = ''
   if (!demo) {
     if (!current.value) {
-      settings.value = true
+      await openSettings()
       return
     }
     if (!input.value.trim()) {
@@ -250,28 +270,58 @@ function send(e: KeyboardEvent) {
     </nav>
     <div class="bottom">
       <button class="nav" @click="help = true" :disabled="busy"><CircleHelp />使用帮助</button>
-      <button class="nav" @click="settings = true" :disabled="busy"><Settings2 />模型设置</button>
+      <button class="nav" @click="openSettings" :disabled="busy"><Settings2 />模型设置</button>
     </div>
   </aside>
   <main :inert="overlay">
     <header class="top">
-      <button class="model" @click="settings = true" :disabled="busy">
+      <div class="grip" title="拖动悬浮窗" @mousedown.left.prevent="windowAction('drag')">
+        <GripVertical /><img :src="mark" alt="" draggable="false" />Freefall
+      </div>
+      <button class="model" @click="openSettings" :disabled="busy">
         <Layers /><span>{{ current?.model || '连接模型' }}</span
         ><ChevronDown />
       </button>
       <div class="status" :class="{ running: busy }">
         <i />{{ !native ? '界面预览' : busy ? (dialog ? '等待确认' : '任务运行中') : '未共享屏幕' }}
       </div>
+      <div class="window-tools">
+        <button class="float-mode" @click="windowAction('float')" title="切换到置顶悬浮窗">
+          <PictureInPicture2 />悬浮窗
+        </button>
+        <button
+          class="icon full-mode"
+          aria-label="打开主窗口"
+          title="打开主窗口"
+          @click="windowAction('main')"
+        >
+          <Expand />
+        </button>
+        <button
+          class="icon tuck"
+          @click="windowAction('hide')"
+          aria-label="收起到托盘"
+          :title="busy ? '收起到托盘，任务继续运行' : '收起到托盘'"
+        >
+          <PanelBottomClose class="wide-icon" /><Minus class="narrow-icon" />
+        </button>
+      </div>
     </header>
     <div class="workspace" :class="{ thread: task }">
       <div v-if="!task" class="intro">
         <Landscape />
+        <button v-if="current" class="small-model" @click="openSettings">
+          <Layers /><span>{{ current.model }}</span
+          ><ChevronDown />
+        </button>
         <h1>{{ current ? '今天，想完成什么？' : '欢迎使用 Freefall' }}</h1>
         <p>
-          {{ current ? '选择一个应用，告诉我你想做什么。' : '连接视觉模型，或先体验一次无需密钥的离线演示。' }}
+          {{
+            current ? '选择一个应用，告诉我你想做什么。' : '连接视觉模型，或先体验一次无需密钥的离线演示。'
+          }}
         </p>
         <div v-if="!current" class="welcome">
-          <button class="primary" @click="settings = true"><Settings2 />配置模型</button>
+          <button class="primary" @click="openSettings"><Settings2 />配置模型</button>
           <button class="outline" @click="run(true)"><Play />试用离线演示</button>
         </div>
       </div>
@@ -298,13 +348,7 @@ function send(e: KeyboardEvent) {
         <div v-else class="line result" :class="{ error: task.failed }">
           <CircleAlert v-if="task.failed" /><CircleCheck v-else />{{ task.result }}
         </div>
-        <button
-          v-if="!busy && !task.demo"
-          class="outline again"
-          @click="fill(task.text)"
-        >
-          修改后再试
-        </button>
+        <button v-if="!busy && !task.demo" class="outline again" @click="fill(task.text)">修改后再试</button>
       </div>
       <div v-if="notice" class="feedback error" role="alert">{{ notice }}</div>
       <div class="composer">
@@ -314,7 +358,7 @@ function send(e: KeyboardEvent) {
           :disabled="busy"
           maxlength="4000"
           aria-label="任务内容"
-          placeholder="描述任务，例如「把当前页面整理成三条要点」"
+          :placeholder="busy ? task?.text : '描述任务，例如「把当前页面整理成三条要点」'"
           @keydown="send"
         />
         <div class="between">
@@ -340,18 +384,14 @@ function send(e: KeyboardEvent) {
         </div>
       </div>
       <div class="examples" v-if="!task && current">
-        <button
-          v-for="e in examples"
-          :key="e.title"
-          @click="fill(e.text)"
-        >
+        <button v-for="e in examples" :key="e.title" @click="fill(e.text)">
           <component :is="e.icon" />{{ e.title }}
         </button>
       </div>
       <div class="footnote">
         {{
           busy
-            ? '连续按两次 Esc 可停止真实任务，管理员窗口前请使用停止按钮。'
+            ? '收起到托盘可继续运行，关闭窗口或连按两次 Esc 可停止。'
             : background
               ? '后台执行会修改目标应用，敏感操作需确认。'
               : '模拟执行也会共享所选画面，确认前不会发送。'
@@ -410,6 +450,11 @@ function send(e: KeyboardEvent) {
       <p>
         模拟执行只展示计划。后台执行可在指定应用中点击或输入，部分窗口和组合键暂不支持。每次任务都会重新确认共享范围。
       </p>
+      <h3>悬浮窗与系统托盘</h3>
+      <p>
+        点右上角「悬浮窗」切换到置顶小窗，拖住左上角调整位置。收起到托盘后任务继续运行，需要确认时会重新显示。左击托盘图标打开主窗口，右击可切换窗口、停止任务或退出。
+      </p>
+      <p>点系统关闭按钮会停止任务并收起到托盘。要完全关闭程序，请在托盘菜单选择「退出 Freefall」。</p>
       <h3>随时停止</h3>
       <p>点击停止，或在普通权限窗口中连按两次 Esc。管理员窗口可能收不到快捷键。停止不会撤销已执行的操作。</p>
       <p>

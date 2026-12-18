@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "freefall-client-core",
  "freefall-windows",

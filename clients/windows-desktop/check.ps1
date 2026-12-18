@@ -10,6 +10,46 @@ function Invoke-Installer([string]$action) {
         throw "MSI failed $($result.ExitCode)"
     }
 }
+# Inspect the original HWND after each single-instance activation. Do not
+# depend on taskbar icon ordering, notification area overflow or screen DPI.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class PanelProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    public static bool Topmost(IntPtr hwnd) { return (GetWindowLongW(hwnd, -20) & 8) != 0; }
+    public static int Width(IntPtr hwnd) {
+        Rect r;
+        return GetClientRect(hwnd, out r) ? r.Right - r.Left : 0;
+    }
+}
+'@
+function Invoke-Activation([string]$mode) {
+    $other = Start-Process $exe -ArgumentList $mode -PassThru
+    if (!$other.WaitForExit(15000)) { $other.Kill(); throw "Second launch failed: $mode" }
+    if ($other.ExitCode -ne 0) { throw "Activation failed: $mode" }
+}
+function Wait-Panel([string]$mode) {
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 200
+        if ($gui.HasExited) { throw "GUI exited during $mode" }
+        $shown = [PanelProbe]::IsWindowVisible($hwnd)
+        $top = [PanelProbe]::Topmost($hwnd)
+        $width = [PanelProbe]::Width($hwnd)
+        if ($mode -eq 'tray' -and !$shown) { break }
+        if ($mode -eq 'floating' -and $shown -and $top -and $width -gt 0 -and $width -lt $initialWidth) { break }
+        if ($mode -eq 'main' -and $shown -and !$top -and $width -eq $initialWidth) { break }
+        if ([DateTime]::UtcNow -gt $until) {
+            throw "Unexpected state for $mode (visible $shown, topmost $top, width $width, initial $initialWidth)"
+        }
+    } while ($true)
+    Write-Host "Verified $mode (visible $shown, topmost $top, width $width)"
+}
 Invoke-Installer '/i'
 try {
     $exe = Join-Path $env:ProgramFiles 'Freefall Desktop/freefall-desktop.exe'
@@ -30,7 +70,15 @@ try {
             throw "Vue did not reach the native profile command. Title '$($gui.MainWindowTitle)', responding: $($gui.Responding)"
         }
         Write-Host 'Desktop window opened and Vue reached the native credential store'
+        $hwnd = $gui.MainWindowHandle
+        $initialWidth = [PanelProbe]::Width($hwnd)
         if (!$gui.CloseMainWindow()) { throw 'Window rejected the close request' }
+        Wait-Panel 'tray'
+        Invoke-Activation '--floating'
+        Wait-Panel 'floating'
+        Invoke-Activation '--main'
+        Wait-Panel 'main'
+        Invoke-Activation '--ui-smoke-exit'
         if (!$gui.WaitForExit(20000)) { throw 'GUI did not close' }
         if ($gui.ExitCode -ne 0) { throw "GUI exited with code $($gui.ExitCode)" }
         Write-Host 'Desktop window closed normally'
