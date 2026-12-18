@@ -3,6 +3,7 @@ mod session;
 mod settings;
 mod shell;
 mod takeover;
+mod workflow;
 use shell::Status;
 
 use serde_json::{Value, json};
@@ -175,6 +176,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             save_profile,
             applications,
             check_model,
+            workflow::prepare_workflow,
             start,
             stop,
             pause,
@@ -187,6 +189,7 @@ pub fn smoke() -> Result<(), String> {
     let (_tx, replies) = channel();
     let req = Request {
         text: "demo".into(),
+        steps: vec![],
         demo: true,
         mode: freefall_client_core::protocol::Mode::DryRun,
         target: None,

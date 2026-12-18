@@ -20,7 +20,7 @@ export type Progress = {
 }
 export type Confirm = { kind: 'confirm'; id: string; text: string; seconds: number; share: boolean }
 export type Paused = { kind: 'paused'; id: string; text: string }
-export type Event = Progress | Confirm | Paused | { kind: 'dismiss' } | { kind: 'resumed' }
+export type Event = RunEvent | Confirm | Paused | { kind: 'dismiss' } | { kind: 'resumed' }
 export type Task = {
   text: string
   scope: string
@@ -39,3 +39,8 @@ export function delivery(s: Progress) {
   if (s.via?.startsWith('ax-')) return '已调用控件'
   return ''
 }
+
+export type FlowEvent =
+  { kind: 'step-start'; index: number } | { kind: 'checkpoint'; index: number; id: string; summary: string }
+export type RunEvent = Progress | FlowEvent
+export type Request = { text: string; demo: boolean; mode: Mode; target: string | null; steps?: string[] }

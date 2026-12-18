@@ -89,7 +89,12 @@ async def check(action: str) -> dict:
 
 def main() -> None:
     action = sys.argv[1]
-    if action in ("models", "probe"):
+    if action in ("extract", "plan"):
+        from .desktop_workflow import prepare
+
+        payload = json.load(sys.stdin)
+        print(json.dumps(asyncio.run(prepare(payload, desktop_config() if action == "plan" else None))))
+    elif action in ("models", "probe"):
         print(json.dumps(asyncio.run(check(action)), ensure_ascii=True))
     elif action == "serve":
         from .cli import exit_with_app
@@ -101,7 +106,9 @@ def main() -> None:
 
         # One task per child. No separate MCP control port or token file.
         async def serve_desktop():
-            hub = Hub(desktop_config(), owner_token=take_owner_token())
+            cfg = desktop_config()
+            cfg.desktop_workflow = os.environ.get("FREEFALL_DESKTOP_WORKFLOW") == "1"
+            hub = Hub(cfg, owner_token=take_owner_token())
             async with listen(
                 hub.websocket, "127.0.0.1", int(sys.argv[2]), max_size=8 << 20, origins=[None], logger=ws_logger()
             ):

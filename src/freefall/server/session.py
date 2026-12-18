@@ -1238,6 +1238,14 @@ class Session:
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
+                    if getattr(self.cfg, "desktop_workflow", False) and result.status == "done":
+                        from ..desktop_workflow import verify_step
+
+                        after = self.clock.now()
+                        frame = await self.ring.wait_for(lambda f: f.t > after and self.frame_hold(f) is None, 5)
+                        if not await verify_step(self.cfg, t.title, result.summary, frame):
+                            result.status = "unverified"
+                            result.error = "请核对窗口结果，当前画面无法确认步骤已完成"
                 finally:
                     self.planning = None
             if b.cfg.guide:
@@ -1260,6 +1268,9 @@ class Session:
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
+                    # The desktop workflow must never advance past a question.
+                    if getattr(self.cfg, "desktop_workflow", False):
+                        await self.emit("error", code="needs_input", message="请补充信息后继续当前步骤")
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
             else:

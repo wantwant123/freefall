@@ -16,6 +16,8 @@ received = threading.Event()
 planned = threading.Event()
 takeover = threading.Event()
 resumed = threading.Event()
+verified = threading.Event()
+checks = []
 visits = []
 
 
@@ -63,7 +65,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         answer = 'done "finished"\n'
         messages = json.dumps(data["messages"], ensure_ascii=False)
-        if "[继续上次任务]" in messages:
+        if "[工作流核验]" in messages:
+            if "image_url" not in messages:
+                return self.send_error(400)
+            checks.append(verified.is_set())
+            answer = "PASS"
+        elif "Verify the title of the local results page" in messages:
+            if not resumed.is_set() or "image_url" not in messages or "finished" not in messages:
+                return self.send_error(400)
+            verified.set()
+            answer = 'done "verified"\n'
+        elif "[继续上次任务]" in messages:
             if not takeover.is_set() or "image_url" not in messages or "press return" not in messages:
                 return self.send_error(400)
             resumed.set()
@@ -102,9 +114,9 @@ if __name__ == "__main__":
             ], env=dict(os.environ, FREEFALL_TEST_CHROME_PID=str(proc.pid), FREEFALL_TEST_PLANNER=base), check=True, timeout=240)
             if not received.wait(5):
                 raise RuntimeError("No matching navigation from Chrome")
-            if not resumed.is_set() or len(visits) != 1:
+            if checks != [False, True] or not verified.is_set() or len(visits) != 1:
                 raise RuntimeError("Expected one submission and a fresh plan after resuming")
-            print("Chrome submitted once, ignored jitter, paused and resumed with a fresh frame")
+            print("Chrome submitted once, ignored jitter, resumed, verified both workflow steps and saved progress")
         finally:
             if proc.poll() is None:
                 subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=False)

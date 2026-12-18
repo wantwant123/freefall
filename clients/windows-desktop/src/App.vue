@@ -8,6 +8,7 @@ import {
   PanelBottomClose,
   Minus,
   Plus,
+  Workflow,
   Settings2,
   Play,
   Pause,
@@ -43,12 +44,23 @@ import {
   type Profile,
   type Target,
   type Task,
+  type Request,
+  type RunEvent,
 } from './model'
 import Settings from './Settings.vue'
+import FlowEditor from './FlowEditor.vue'
 import Landscape from './Landscape.vue'
 import mark from './mark.svg'
 
 const native = isTauri()
+const workflow = ref(false)
+const preparing = ref(false)
+const locked = computed(() => busy.value || preparing.value)
+function showWorkflow(open: boolean) {
+  if (locked.value) return
+  notice.value = ''
+  workflow.value = open
+}
 const current = ref<Profile>(),
   settings = ref(false),
   picker = ref(false),
@@ -122,7 +134,12 @@ function clearHistory() {
   tasks.value = []
   reset()
 }
+function openHistory(entry: Task) {
+  showWorkflow(false)
+  task.value = entry
+}
 function reset() {
+  showWorkflow(false)
   task.value = undefined
   input.value = ''
   notice.value = ''
@@ -187,6 +204,7 @@ function scroll() {
 }
 async function run(demo = false) {
   if (busy.value) return
+  if (demo) showWorkflow(false)
   notice.value = ''
   if (!demo) {
     if (!current.value) {
@@ -207,8 +225,6 @@ async function run(demo = false) {
     return
   }
   const text = demo ? '离线演示 · 模拟点击与输入' : input.value.trim()
-  busy.value = true
-  stopping.value = false
   const runMode = demo ? 'dry-run' : mode.value
   tasks.value.unshift({
     text,
@@ -224,9 +240,42 @@ async function run(demo = false) {
   const entry = tasks.value[0]
   task.value = entry
   if (!demo) input.value = ''
+  try {
+    await execute({ text, demo, mode: runMode, target: entry.target?.id ?? null }, (e) => {
+      if (e.kind === 'checkpoint' || e.kind === 'step-start') return
+      if (demo && e.kind === 'say') {
+        e.text = entry.steps.some((s) => s.kind === 'say')
+          ? '演示结束，没有向真实应用发送内容。'
+          : '这是离线演示，以下点击和输入只在模拟桌面上规划。'
+      }
+      entry.steps.push(e)
+      scroll()
+    })
+    entry.failed = entry.steps.some((s) => s.ok === false)
+    const delivered = entry.steps.filter(delivery).length
+    entry.result =
+      runMode === 'dry-run'
+        ? '仅预览，未向桌面发送任何操作'
+        : delivered
+          ? `已发送 ${delivered} 次操作，请在目标应用核对结果`
+          : '未向目标应用发送操作'
+    if (entry.failed) entry.result += '，部分步骤失败'
+  } catch (e) {
+    entry.result = (runMode === 'dry-run' ? '仅预览，未操作桌面 · ' : '') + String(e)
+    entry.failed = true
+  }
+  scroll()
+}
+async function execute(request: Request, progress: (event: RunEvent) => void) {
+  if (busy.value) throw new Error('已有任务正在执行')
+  busy.value = true
+  stopping.value = false
+  notice.value = ''
+  mode.value = request.mode
   const events = new Channel<Event>()
+  let open = true
   events.onmessage = (e) => {
-    if (!busy.value || task.value !== entry) return
+    if (!open) return
     if (e.kind === 'paused' || e.kind === 'resumed') {
       changing.value = false
       paused.value = e.kind === 'paused' ? e : undefined
@@ -242,33 +291,13 @@ async function run(demo = false) {
       dialog.value = undefined
       clearInterval(timer)
     } else {
-      if (demo && e.kind === 'say') {
-        e.text = entry.steps.some((s) => s.kind === 'say')
-          ? '演示结束，没有向真实应用发送内容。'
-          : '这是离线演示，以下点击和输入只在模拟桌面上规划。'
-      }
-      entry.steps.push(e)
-      scroll()
+      progress(e)
     }
   }
   try {
-    await invoke('start', {
-      request: { text, demo, mode: runMode, target: entry.target?.id ?? null },
-      events,
-    })
-    entry.failed = entry.steps.some((s) => s.ok === false)
-    const delivered = entry.steps.filter(delivery).length
-    entry.result =
-      runMode === 'dry-run'
-        ? '仅预览，未向桌面发送任何操作'
-        : delivered
-          ? `已发送 ${delivered} 次操作，请在目标应用核对结果`
-          : '未向目标应用发送操作'
-    if (entry.failed) entry.result += '，部分步骤失败'
-  } catch (e) {
-    entry.result = (runMode === 'dry-run' ? '仅预览，未操作桌面 · ' : '') + String(e)
-    entry.failed = true
+    await invoke('start', { request, events })
   } finally {
+    open = false
     busy.value = false
     changing.value = false
     paused.value = undefined
@@ -288,15 +317,23 @@ function send(e: KeyboardEvent) {
 <template>
   <aside :inert="overlay">
     <div class="brand"><img :src="mark" alt="" />Freefall</div>
-    <button class="primary new" @click="reset" :disabled="busy"><Plus />新建任务</button>
-    <button class="nav" @click="run(true)" :disabled="busy"><Play />离线演示</button>
+    <button class="primary new" @click="reset" :disabled="locked"><Plus />新建任务</button>
+    <button
+      class="nav flow-link"
+      :class="{ active: workflow }"
+      @click="showWorkflow(true)"
+      :disabled="locked"
+    >
+      <Workflow />工作流
+    </button>
+    <button class="nav" @click="run(true)" :disabled="locked"><Play />离线演示</button>
     <div class="between recent">
       <span>本次会话</span
       ><button
         v-if="tasks.length"
         class="icon"
         aria-label="清空会话记录"
-        :disabled="busy"
+        :disabled="locked"
         @click="clearHistory"
       >
         <Trash2 />
@@ -308,16 +345,16 @@ function send(e: KeyboardEvent) {
         v-for="(item, i) in tasks"
         :key="i"
         class="nav"
-        :class="{ active: item === task }"
-        :disabled="busy"
-        @click="task = item"
+        :class="{ active: !workflow && item === task }"
+        :disabled="locked"
+        @click="openHistory(item)"
       >
         <MessageSquare /><span>{{ item.text }}</span>
       </button>
     </nav>
     <div class="bottom">
-      <button class="nav" @click="help = true" :disabled="busy"><CircleHelp />使用帮助</button>
-      <button class="nav" @click="openSettings" :disabled="busy"><Settings2 />模型设置</button>
+      <button class="nav" @click="help = true" :disabled="locked"><CircleHelp />使用帮助</button>
+      <button class="nav" @click="openSettings" :disabled="locked"><Settings2 />模型设置</button>
     </div>
   </aside>
   <main :inert="overlay">
@@ -325,7 +362,7 @@ function send(e: KeyboardEvent) {
       <div class="grip" title="拖动悬浮窗" @mousedown.left.prevent="windowAction('drag')">
         <GripVertical /><img :src="mark" alt="" draggable="false" />Freefall
       </div>
-      <button class="model" @click="openSettings" :disabled="busy">
+      <button class="model" @click="openSettings" :disabled="locked">
         <Layers /><span>{{ current?.model || '连接模型' }}</span
         ><ChevronDown />
       </button>
@@ -364,7 +401,22 @@ function send(e: KeyboardEvent) {
         </button>
       </div>
     </header>
-    <div class="workspace" :class="{ thread: task }">
+    <FlowEditor
+      v-show="workflow"
+      :profile="current"
+      :busy="busy && workflow"
+      :paused="paused"
+      :changing="changing"
+      :stopping="stopping"
+      :execute="execute"
+      @settings="openSettings"
+      @preparing="preparing = $event"
+      @pause="changeExecution()"
+      @resume="changeExecution(paused)"
+      @stop="stop"
+    />
+    <div v-if="workflow && notice" class="feedback error" role="alert">{{ notice }}</div>
+    <div v-show="!workflow" class="workspace" :class="{ thread: task }">
       <div v-if="!task" class="intro">
         <Landscape />
         <button v-if="current" class="small-model" @click="openSettings">
@@ -519,7 +571,15 @@ function send(e: KeyboardEvent) {
   <div class="veil" v-if="dialog">
     <section class="modal" role="alertdialog" aria-modal="true" aria-label="任务确认">
       <header>
-        <h2>{{ dialog.share ? '确认' + modes[mode] + '与共享范围' : '允许这次操作？' }}</h2>
+        <h2>
+          {{
+            dialog.share
+              ? workflow
+                ? '确认工作流与共享范围'
+                : '确认' + modes[mode] + '与共享范围'
+              : '允许这次操作？'
+          }}
+        </h2>
         <LockKeyhole />
       </header>
       <p class="summary">{{ dialog.text }}</p>
@@ -546,6 +606,10 @@ function send(e: KeyboardEvent) {
         仅预览只展示计划。用 Chrome
         查资料时，请选具体窗口和「前台执行」，确认后保持窗口在前台。后台执行可操作部分控件，不支持 Ctrl+T
         等组合键。每次任务结束后会回到仅预览。
+      </p>
+      <h3>工作流</h3>
+      <p>
+        导入文档或粘贴说明，按行拆分或使用模型拆解。核对步骤后选择一个窗口执行。每步单独验证，失败后先核对原窗口，再编辑、跳过或继续。运行进度与模板保存在本机，可在工作流内清除。
       </p>
       <h3>暂停与继续</h3>
       <p>

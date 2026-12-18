@@ -78,6 +78,8 @@ pub fn apps() -> Vec<App> {
 
 #[derive(Deserialize)]
 pub struct Request {
+    #[serde(default)]
+    pub steps: Vec<String>,
     pub text: String,
     pub demo: bool,
     pub mode: Mode,
@@ -91,7 +93,7 @@ pub struct Control {
 }
 
 impl Control {
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::Acquire) {
             Err("已停止".into())
         } else {
@@ -128,6 +130,17 @@ impl Drop for Apartment {
 
 impl Request {
     fn validate(&self, profile: &Profile) -> Result<(), String> {
+        if !self.steps.is_empty()
+            && (self.mode != Mode::Drive
+                || self.demo
+                || self.steps.len() > 200
+                || self
+                    .steps
+                    .iter()
+                    .any(|s| s.trim().is_empty() || s.chars().count() > 2000))
+        {
+            return Err("工作流需要选择前台应用，最多 200 步，每步限 2000 字".into());
+        }
         if self.text.trim().is_empty() || self.text.len() > 16000 {
             return Err("请输入有效的任务内容".into());
         }
@@ -199,6 +212,9 @@ pub fn run(
         .map_err(|_| "无法分配本地端口")?;
     let secret = owner::random_hex()?;
     let mut cmd = profile.command("serve")?;
+    if !request.steps.is_empty() {
+        cmd.env("FREEFALL_DESKTOP_WORKFLOW", "1");
+    }
     cmd.arg(addr.port().to_string()).env(owner::TOKEN_ENV, &secret);
     let _brain = StartedBrain::start(cmd, addr, Duration::from_secs(25))
         .map_err(|_| "内置服务启动失败，请检查安装文件和 Windows 应用控制记录。")?;
@@ -261,8 +277,17 @@ pub fn run(
             Mode::Background => "后台执行会实际操作应用，不支持 Ctrl 等组合快捷键。",
             _ => "仅预览步骤，不向应用发送任何点击或按键。",
         };
+        let grant = if request.steps.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "将执行「{}」中待处理的 {} 步。每步额外调用模型核对新画面，可能产生费用。",
+                request.text,
+                request.steps.len()
+            )
+        };
         let message = format!(
-            "{action}将任务内容和{scope}交给 {}（{}）。任务结束即停止共享。",
+            "{grant}{action}将任务内容和{scope}交给 {}（{}）。任务结束即停止共享。",
             profile.spec(),
             profile.url
         );
@@ -302,227 +327,257 @@ pub fn run(
     };
     // Each attempt owns its connection, frame mappings, pending prompts,
     // command queue and capture streams. Drop all of them before pausing.
-    let mut execute =
-        |task: &str, remaining: Duration, history: &mut std::collections::VecDeque<String>| -> Result<(), String> {
-            let started = Instant::now();
-            let mut cfg = cfg.clone();
-            let backends = sources(target.as_ref().map(|a| a.binding), &request)?;
-            if let Some(app) = &target {
-                let display = freefall_client_core::privacy::private_display(
-                    app.binding,
-                    &backends.capture.displays(),
-                    &backends.capture.windows(),
-                )
-                .ok_or("找不到应用所在的显示器")?;
-                cfg.scope = CaptureScope::Private {
-                    display,
-                    binding: app.binding,
-                    name: app.name.clone(),
-                };
-            }
-            let ws = WsTransport::connect(&owner::url(addr), Duration::from_secs(5))?;
-            let mut client = Client::new(cfg, ws, backends);
-            if let Some(monitor) = monitor.take() {
-                client.set_user_monitor(monitor);
-            }
-            if let (Some(window), Some(watch)) = (foreground, watch.clone()) {
-                client.set_input_guard(move |line| {
-                    watch.check_target(window)?;
-                    foreground::allowed(line)
-                });
-            }
-            client.enable_dialogs(control.cancel.clone());
-            let info = client.start(Duration::from_secs(5))?;
-            if info.provider.as_deref() != Some(&profile.spec())
-                || info.decider.as_deref() != Some("local")
-                || info.stt.as_deref() != Some("off")
-            {
-                return Err("服务配置与所选模型不一致，未共享屏幕。".into());
-            }
-            if task == request.text {
-                note("本地服务已验证")?;
-            }
-            let poll = |c: &mut Client<WsTransport>| -> Result<(), String> {
-                if let (Some(window), Some(watch)) = (foreground, watch.as_ref()) {
-                    watch.check_target(window)?;
-                }
-                c.poll_user()?;
-                if c.stopped() {
-                    return Err("已停止".into());
-                }
-                control.check()
+    let mut execute = |task: &str,
+                       resumed: bool,
+                       remaining: Duration,
+                       history: &mut std::collections::VecDeque<String>|
+     -> Result<String, String> {
+        let started = Instant::now();
+        let mut cfg = cfg.clone();
+        let backends = sources(target.as_ref().map(|a| a.binding), &request)?;
+        if let Some(app) = &target {
+            let display = freefall_client_core::privacy::private_display(
+                app.binding,
+                &backends.capture.displays(),
+                &backends.capture.windows(),
+            )
+            .ok_or("找不到应用所在的显示器")?;
+            cfg.scope = CaptureScope::Private {
+                display,
+                binding: app.binding,
+                name: app.name.clone(),
             };
-            poll(&mut client)?;
+        }
+        let ws = WsTransport::connect(&owner::url(addr), Duration::from_secs(5))?;
+        let mut client = Client::new(cfg, ws, backends);
+        if let Some(monitor) = monitor.take() {
+            client.set_user_monitor(monitor);
+        }
+        if let (Some(window), Some(watch)) = (foreground, watch.clone()) {
+            client.set_input_guard(move |line| {
+                watch.check_target(window)?;
+                foreground::allowed(line)
+            });
+        }
+        client.enable_dialogs(control.cancel.clone());
+        let info = client.start(Duration::from_secs(5))?;
+        if info.provider.as_deref() != Some(&profile.spec())
+            || info.decider.as_deref() != Some("local")
+            || info.stt.as_deref() != Some("off")
+        {
+            return Err("服务配置与所选模型不一致，未共享屏幕。".into());
+        }
+        if !resumed {
+            note("本地服务已验证")?;
+        }
+        let poll = |c: &mut Client<WsTransport>| -> Result<(), String> {
+            if let (Some(window), Some(watch)) = (foreground, watch.as_ref()) {
+                watch.check_target(window)?;
+            }
+            c.poll_user()?;
+            if c.stopped() {
+                return Err("已停止".into());
+            }
+            control.check()
+        };
+        poll(&mut client)?;
 
-            if !client.capture_once()? {
-                poll(&mut client)?;
-                return Err("无法捕获目标，请确保应用窗口可见。".into());
+        if !client.capture_once()? {
+            poll(&mut client)?;
+            return Err("无法捕获目标，请确保应用窗口可见。".into());
+        }
+        poll(&mut client)?;
+        client.send_text(task)?;
+        note(if request.demo {
+            "已载入演示画面，未读取真实桌面"
+        } else if resumed {
+            "已获取新画面，正在重新规划剩余步骤"
+        } else {
+            "已提交任务，正在分析画面"
+        })?;
+        let mut last_frame = Instant::now();
+        let mut lines = std::collections::HashMap::new();
+        let mut task_id = None;
+        while started.elapsed() < remaining {
+            poll(&mut client)?;
+            let event = client.pump(Duration::from_millis(75))?;
+            if let Some(BrainEvent::Commands(ref cmds)) = event {
+                for cmd in &cmds.cmds {
+                    lines.insert(cmd.cmd_id.clone(), cmd.line.clone());
+                }
+            }
+            for result in client.results.drain(..) {
+                let action = lines.remove(&result.cmd_id).unwrap_or(result.cmd_id);
+                let via = result.observed.as_ref().and_then(|v| v["via"].as_str());
+                if let (Some(window), Some(watch)) = (foreground, &watch) {
+                    if result.ok && via.is_some_and(|v| v != "noop") {
+                        if history.len() == 12 {
+                            history.pop_front();
+                        }
+                        // Never re-label arbitrary model-generated text as user instructions.
+                        let summary = if action.starts_with("press ")
+                            && action.chars().all(|c| c.is_ascii_alphanumeric() || " +#".contains(c))
+                        {
+                            action.as_str()
+                        } else {
+                            action.split_whitespace().next().unwrap_or("input")
+                        };
+                        history.push_back(summary.chars().take(48).collect::<String>());
+                    }
+                    if !result.ok {
+                        if result.error.as_deref().is_some_and(|e| {
+                            e.contains("user input while typing") || e.contains("while typing") && e.contains("window")
+                        }) {
+                            watch.pause("输入被接管，可能已输入部分文字");
+                        }
+                        watch.check_target(window)?;
+                    }
+                }
+                let error = result.error.as_deref().map(explain);
+                emit(json!({"kind":"action","text":action,"ok":result.ok,"error":error,"via":via}))?;
+                if drive && let Some(why) = error {
+                    return Err(format!("前台执行已停止：{why}"));
+                }
             }
             poll(&mut client)?;
-            client.send_text(task)?;
-            note(if request.demo {
-                "已载入演示画面，未读取真实桌面"
-            } else if task != request.text {
-                "已获取新画面，正在重新规划剩余步骤"
-            } else {
-                "已提交任务，正在分析画面"
-            })?;
-            let mut last_frame = Instant::now();
-            let mut lines = std::collections::HashMap::new();
-            let mut task_id = None;
-            while started.elapsed() < remaining {
-                poll(&mut client)?;
-                let event = client.pump(Duration::from_millis(75))?;
-                if let Some(BrainEvent::Commands(ref cmds)) = event {
-                    for cmd in &cmds.cmds {
-                        lines.insert(cmd.cmd_id.clone(), cmd.line.clone());
-                    }
-                }
-                for result in client.results.drain(..) {
-                    let action = lines.remove(&result.cmd_id).unwrap_or(result.cmd_id);
-                    let via = result.observed.as_ref().and_then(|v| v["via"].as_str());
-                    if let (Some(window), Some(watch)) = (foreground, &watch) {
-                        if result.ok && via.is_some_and(|v| v != "noop") {
-                            if history.len() == 12 {
-                                history.pop_front();
-                            }
-                            // Never re-label arbitrary model-generated text as user instructions.
-                            let summary = if action.starts_with("press ")
-                                && action.chars().all(|c| c.is_ascii_alphanumeric() || " +#".contains(c))
-                            {
-                                action.as_str()
-                            } else {
-                                action.split_whitespace().next().unwrap_or("input")
-                            };
-                            history.push_back(summary.chars().take(48).collect::<String>());
-                        }
-                        if !result.ok {
-                            if result.error.as_deref().is_some_and(|e| {
-                                e.contains("user input while typing")
-                                    || e.contains("while typing") && e.contains("window")
-                            }) {
-                                watch.pause("输入被接管，可能已输入部分文字");
-                            }
-                            watch.check_target(window)?;
-                        }
-                    }
-                    let error = result.error.as_deref().map(explain);
-                    emit(json!({"kind":"action","text":action,"ok":result.ok,"error":error,"via":via}))?;
-                    if drive && let Some(why) = error {
-                        return Err(format!("前台执行已停止：{why}"));
-                    }
-                }
-                poll(&mut client)?;
-                match event {
-                    Some(BrainEvent::ConfirmRequest(r)) => {
-                        let yes = ask(&r.confirm_id, r.summary, r.countdown_s, false, &mut || {
-                            if let Some(watch) = &watch {
-                                watch.poll(false)?;
-                            } else {
-                                poll(&mut client)?;
-                            }
-                            Ok(client.dialog_expired())
-                        })?;
-                        if let Some(window) = foreground {
-                            if !yes {
-                                client.reply_dialog(&r.confirm_id, false)?;
-                                return Err("已拒绝该操作，前台执行已停止".into());
-                            }
-                            if window.activate().is_err() {
-                                if let Some(watch) = &watch {
-                                    watch.pause("无法恢复目标窗口焦点");
-                                }
-                                return Err("无法恢复目标窗口焦点".into());
-                            }
+            match event {
+                Some(BrainEvent::ConfirmRequest(r)) => {
+                    let yes = ask(&r.confirm_id, r.summary, r.countdown_s, false, &mut || {
+                        if let Some(watch) = &watch {
+                            watch.poll(false)?;
+                        } else {
                             poll(&mut client)?;
                         }
-                        let approved = client.reply_dialog(&r.confirm_id, yes)?;
-                        if drive && !approved {
-                            return Err("确认已超时，前台执行已停止".into());
+                        Ok(client.dialog_expired())
+                    })?;
+                    if let Some(window) = foreground {
+                        if !yes {
+                            client.reply_dialog(&r.confirm_id, false)?;
+                            return Err("已拒绝该操作，前台执行已停止".into());
                         }
-                        note(if approved {
-                            "已允许本次操作"
-                        } else {
-                            "已拒绝本次操作"
-                        })?;
-                    }
-                    Some(BrainEvent::Say(s)) => emit(json!({"kind":"say","text":s.text}))?,
-                    Some(BrainEvent::Error(e)) => return Err(format!("{} · {}", e.code, e.message)),
-                    Some(BrainEvent::TaskUpdated(t)) if t.origin.as_deref() != Some("model") => {
-                        if task_id.get_or_insert_with(|| t.task_id.clone()) != &t.task_id {
-                            continue;
-                        }
-                        if t.state == "stopped" {
-                            return Err("服务已终止任务".into());
-                        }
-                        if t.state == "done" {
-                            if let Some(summary) = t.notes.last()
-                                && !summary.is_empty()
-                                && !matches!(summary.as_str(), "asked" | "done")
-                                && client.said.last() != Some(summary)
-                            {
-                                emit(json!({"kind":"say","text":summary}))?;
+                        if window.activate().is_err() {
+                            if let Some(watch) = &watch {
+                                watch.pause("无法恢复目标窗口焦点");
                             }
-                            return Ok(());
+                            return Err("无法恢复目标窗口焦点".into());
+                        }
+                        poll(&mut client)?;
+                    }
+                    let approved = client.reply_dialog(&r.confirm_id, yes)?;
+                    if drive && !approved {
+                        return Err("确认已超时，前台执行已停止".into());
+                    }
+                    note(if approved {
+                        "已允许本次操作"
+                    } else {
+                        "已拒绝本次操作"
+                    })?;
+                }
+                Some(BrainEvent::Say(s)) => emit(json!({"kind":"say","text":s.text}))?,
+                Some(BrainEvent::Error(e)) => {
+                    if !request.steps.is_empty() {
+                        let why = match e.code.as_str() {
+                            "needs_input" => Some("请按上方问题补充当前步骤，再继续执行。"),
+                            "unverified" => Some("画面无法确认当前步骤已完成。请先核对结果，再决定重试或跳过。"),
+                            "timeout" | "max_turns" => {
+                                Some("当前步骤已达到时间或轮次上限。请核对结果后拆分步骤或继续。")
+                            }
+                            "stuck" => Some("当前步骤重复操作但没有进展，请检查窗口或调整步骤。"),
+                            _ => None,
+                        };
+                        if let Some(why) = why {
+                            return Err(why.into());
                         }
                     }
-                    _ => {}
+                    return Err(format!("{} · {}", e.code, e.message));
                 }
-                if last_frame.elapsed() >= Duration::from_secs(1) {
-                    if !client.capture_once()? {
-                        poll(&mut client)?;
-                        return Err("目标不可见或进程已变化，已停止共享。".into());
+                Some(BrainEvent::TaskUpdated(t)) if t.origin.as_deref() != Some("model") => {
+                    if task_id.get_or_insert_with(|| t.task_id.clone()) != &t.task_id {
+                        continue;
                     }
-                    last_frame = Instant::now();
+                    if t.state == "stopped" {
+                        return Err("服务已终止任务".into());
+                    }
+                    if t.state == "done" {
+                        if let Some(summary) = t.notes.last()
+                            && !summary.is_empty()
+                            && !matches!(summary.as_str(), "asked" | "done")
+                            && client.said.last() != Some(summary)
+                        {
+                            emit(json!({"kind":"say","text":summary}))?;
+                        }
+                        return Ok(t
+                            .notes
+                            .last()
+                            .or_else(|| client.said.last())
+                            .cloned()
+                            .unwrap_or_default());
+                    }
                 }
+                _ => {}
             }
-            Err("任务超过三分钟，已停止".into())
-        };
-    let mut remaining = Duration::from_secs(180);
-    let mut history = std::collections::VecDeque::new();
-    let mut task = request.text.clone();
-    loop {
-        let started = Instant::now();
-        let outcome = execute(&task, remaining, &mut history);
-        control.check()?;
-        let (Some(window), Some(watch)) = (foreground, watch.as_ref()) else {
-            return outcome;
-        };
-        let Some(mut reason) = watch.reason.get() else {
-            return outcome;
-        };
-        remaining = remaining.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err("任务超过三分钟，已停止".into());
+            if last_frame.elapsed() >= Duration::from_secs(1) {
+                if !client.capture_once()? {
+                    poll(&mut client)?;
+                    return Err("目标不可见或进程已变化，已停止共享。".into());
+                }
+                last_frame = Instant::now();
+            }
         }
+        Err("任务超过三分钟，已停止".into())
+    };
+    let mut run_step = |original: &str| -> Result<String, String> {
+        let mut remaining = Duration::from_secs(180);
+        let mut history = std::collections::VecDeque::new();
+        let mut task = original.to_owned();
         loop {
-            if !window.bound() {
-                return Err("所选窗口已关闭，请重新选择应用".into());
+            let started = Instant::now();
+            let outcome = execute(&task, task != original, remaining, &mut history);
+            control.check()?;
+            let (Some(window), Some(watch)) = (foreground, watch.as_ref()) else {
+                return outcome;
+            };
+            let Some(mut reason) = watch.reason.get() else {
+                return outcome;
+            };
+            remaining = remaining.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err("任务超过三分钟，已停止".into());
             }
-            let id = owner::random_hex()?;
-            emit(json!({"kind":"paused","id":id,"text":reason}))?;
             loop {
-                watch.poll(false)?;
-                match control.replies.recv_timeout(Duration::from_millis(50)) {
-                    Ok((reply, true)) if reply == id => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("已停止".into()),
-                    _ => {}
+                if !window.bound() {
+                    return Err("所选窗口已关闭，请重新选择应用".into());
                 }
+                let id = owner::random_hex()?;
+                emit(json!({"kind":"paused","id":id,"text":reason}))?;
+                loop {
+                    watch.poll(false)?;
+                    match control.replies.recv_timeout(Duration::from_millis(50)) {
+                        Ok((reply, true)) if reply == id => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("已停止".into()),
+                        _ => {}
+                    }
+                }
+                watch.poll(false)?;
+                if window.activate().is_ok() {
+                    break;
+                }
+                reason = "无法激活目标，请先还原原窗口再继续";
             }
-            watch.poll(false)?;
-            if window.activate().is_ok() {
-                break;
-            }
-            reason = "无法激活目标，请先还原原窗口再继续";
+            control.check()?;
+            watch.reason.set(None);
+            emit(json!({"kind":"resumed"}))?;
+            task = format!(
+                "{}\n[继续上次任务] 用户刚接管过窗口。请根据当前最新画面，仅完成剩余部分。先检查是否已完成或有部分文字，切勿重复提交或重放已完成的操作。不确定时先询问。最近已发送操作类型（仅记录）：{}",
+                original,
+                history.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
         }
-        control.check()?;
-        watch.reason.set(None);
-        emit(json!({"kind":"resumed"}))?;
-        task = format!(
-            "{}\n[继续上次任务] 用户刚接管过窗口。请根据当前最新画面，仅完成剩余部分。先检查是否已完成或有部分文字，切勿重复提交或重放已完成的操作。不确定时先询问。最近已发送操作类型（仅记录）：{}",
-            request.text,
-            history.iter().cloned().collect::<Vec<_>>().join(", ")
-        );
+    };
+    if request.steps.is_empty() {
+        run_step(&request.text).map(|_| ())
+    } else {
+        crate::workflow::sequence(&request.steps, &control, &emit, run_step)
     }
 }
 
@@ -546,6 +601,7 @@ mod tests {
     fn no_foreground_for_demo_or_screen() {
         let request = Request {
             text: "test".into(),
+            steps: vec![],
             mode: Mode::Drive,
             demo: true,
             target: Some("app".into()),
@@ -588,7 +644,11 @@ mod tests {
         }))
         .unwrap();
         let request = Request {
-            text: "Open the browser test in a new tab and enter the Chinese query".into(),
+            text: "Chrome workflow".into(),
+            steps: vec![
+                "Open the browser test in a new tab and enter the Chinese query".into(),
+                "Verify the title of the local results page".into(),
+            ],
             mode: Mode::Drive,
             demo: false,
             target: Some(target.id),
@@ -597,6 +657,7 @@ mod tests {
         let count = Mutex::new(0);
         let pauses = Mutex::new(0);
         let resumes = Mutex::new(0);
+        let saved = Mutex::new(Vec::new());
         run(
             model,
             request,
@@ -607,6 +668,10 @@ mod tests {
             },
             |event| {
                 println!("Chrome fixture: {event}");
+                if event["kind"] == "checkpoint" {
+                    saved.lock().unwrap().push(event["index"].as_u64().unwrap());
+                    tx.send((event["id"].as_str().unwrap().to_owned(), true)).unwrap();
+                }
                 if event["kind"] == "paused" {
                     assert_eq!(event["text"], "检测到鼠标大幅移动");
                     assert_eq!(*count.lock().unwrap(), 3);
@@ -627,6 +692,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(saved.into_inner().unwrap(), vec![0, 1]);
         assert_eq!(pauses.into_inner().unwrap(), 1);
         assert_eq!(resumes.into_inner().unwrap(), 1);
         assert_eq!(count.into_inner().unwrap(), 3);
