@@ -32,7 +32,16 @@ import {
   LockKeyhole,
   Check,
 } from 'lucide-vue-next'
-import type { Confirm, Event, Profile, Target, Task } from './model'
+import {
+  delivery,
+  modes,
+  type Mode,
+  type Confirm,
+  type Event,
+  type Profile,
+  type Target,
+  type Task,
+} from './model'
 import Settings from './Settings.vue'
 import Landscape from './Landscape.vue'
 import mark from './mark.svg'
@@ -48,7 +57,7 @@ const targets = ref<Target[]>([]),
 const scope = computed(() => selected.value?.name ?? (screen.value ? '主显示器' : '选择应用'))
 const busy = ref(false),
   stopping = ref(false),
-  background = ref(false),
+  mode = ref<Mode>('dry-run'),
   notice = ref(''),
   input = ref('')
 const tasks = ref<Task[]>([]),
@@ -92,6 +101,12 @@ function fill(text: string) {
   input.value = text
   field.value?.focus()
 }
+function prepareDrive(entry: Task) {
+  if (busy.value || !entry.target) return
+  choose(entry.target)
+  mode.value = 'drive'
+  fill(entry.text)
+}
 function clearHistory() {
   tasks.value = []
   reset()
@@ -100,7 +115,7 @@ function reset() {
   task.value = undefined
   input.value = ''
   notice.value = ''
-  background.value = false
+  mode.value = 'dry-run'
   screen.value = false
   selected.value = undefined
   nextTick(() => field.value?.focus())
@@ -115,7 +130,7 @@ function choose(item?: Target) {
   selected.value = item
   screen.value = !item
   picker.value = false
-  if (!item) background.value = false
+  mode.value = 'dry-run'
 }
 async function refresh() {
   picker.value = true
@@ -172,12 +187,13 @@ async function run(demo = false) {
   const text = demo ? '离线演示 · 模拟点击与输入' : input.value.trim()
   busy.value = true
   stopping.value = false
-  const backgroundRun = !demo && background.value
+  const runMode = demo ? 'dry-run' : mode.value
   tasks.value.unshift({
     text,
     scope: demo ? '演示桌面' : scope.value,
     demo,
-    background: backgroundRun,
+    mode: runMode,
+    target: demo ? undefined : selected.value,
     steps: [],
     result: '',
     failed: false,
@@ -211,23 +227,26 @@ async function run(demo = false) {
   }
   try {
     await invoke('start', {
-      request: { text, demo, background: backgroundRun, target: demo ? null : (selected.value?.id ?? null) },
+      request: { text, demo, mode: runMode, target: entry.target?.id ?? null },
       events,
     })
     entry.failed = entry.steps.some((s) => s.ok === false)
-    entry.result = entry.failed
-      ? '任务已结束，部分操作未成功'
-      : backgroundRun
-        ? '任务已结束，请核对目标应用'
-        : '模拟完成，没有执行实际操作'
+    const delivered = entry.steps.filter(delivery).length
+    entry.result =
+      runMode === 'dry-run'
+        ? '仅预览，未向桌面发送任何操作'
+        : delivered
+          ? `已发送 ${delivered} 次操作，请在目标应用核对结果`
+          : '未向目标应用发送操作'
+    if (entry.failed) entry.result += '，部分步骤失败'
   } catch (e) {
-    entry.result = String(e)
+    entry.result = (runMode === 'dry-run' ? '仅预览，未操作桌面 · ' : '') + String(e)
     entry.failed = true
   } finally {
     busy.value = false
     dialog.value = undefined
     clearInterval(timer)
-    background.value = false
+    mode.value = 'dry-run'
     scroll()
   }
 }
@@ -329,7 +348,7 @@ function send(e: KeyboardEvent) {
         <div class="question">{{ task.text }}</div>
         <div class="caption">
           <img :src="mark" alt="" />Freefall
-          <small>{{ task.scope }} · {{ task.background ? '后台执行' : '模拟执行' }}</small>
+          <small>{{ task.scope }} · {{ modes[task.mode] }}</small>
         </div>
         <div
           v-for="(s, i) in task.steps"
@@ -337,9 +356,13 @@ function send(e: KeyboardEvent) {
           class="line"
           :class="{ error: s.ok === false, say: s.kind === 'say' }"
         >
-          <CircleAlert v-if="s.ok === false" /><Check v-else-if="s.kind !== 'say'" />
+          <CircleAlert v-if="s.ok === false" />
+          <ListChecks v-else-if="s.kind === 'action' && task.mode === 'dry-run'" />
+          <Check v-else-if="s.kind !== 'say'" />
           <span
-            >{{ s.text }}<small v-if="s.error"> · {{ s.error }}</small></span
+            ><strong v-if="s.kind === 'action' && task.mode === 'dry-run'" class="planned">未执行</strong>
+            <small v-else-if="delivery(s)" class="delivered">{{ delivery(s) }}</small>{{ s.text
+            }}<small v-if="s.error"> · {{ s.error }}</small></span
           >
         </div>
         <div class="line" v-if="busy">
@@ -348,6 +371,13 @@ function send(e: KeyboardEvent) {
         <div v-else class="line result" :class="{ error: task.failed }">
           <CircleAlert v-if="task.failed" /><CircleCheck v-else />{{ task.result }}
         </div>
+        <button
+          v-if="!busy && task.target && task.mode !== 'drive'"
+          class="outline again"
+          @click="prepareDrive(task)"
+        >
+          改用前台执行
+        </button>
         <button v-if="!busy && !task.demo" class="outline again" @click="fill(task.text)">修改后再试</button>
       </div>
       <div v-if="notice" class="feedback error" role="alert">{{ notice }}</div>
@@ -367,11 +397,14 @@ function send(e: KeyboardEvent) {
               <Monitor /><span>{{ scope }}</span
               ><ChevronDown />
             </button>
-            <label class="chip" :class="{ live: background }"
+            <label class="chip" :class="{ live: mode !== 'dry-run' }"
               ><ShieldCheck />
-              <select aria-label="执行模式" v-model="background" :disabled="busy">
-                <option :value="false">模拟执行</option>
-                <option :value="true" :disabled="!selected">
+              <select aria-label="执行模式" v-model="mode" :disabled="busy">
+                <option value="dry-run">仅预览</option>
+                <option value="drive" :disabled="!selected">
+                  前台执行{{ selected ? '' : '（先选应用）' }}
+                </option>
+                <option value="background" :disabled="!selected">
                   后台执行{{ selected ? '' : '（先选应用）' }}
                 </option></select
               ><ChevronDown />
@@ -390,11 +423,11 @@ function send(e: KeyboardEvent) {
       </div>
       <div class="footnote">
         {{
-          busy
-            ? '收起到托盘可继续运行，关闭窗口或连按两次 Esc 可停止。'
-            : background
-              ? '后台执行会修改目标应用，敏感操作需确认。'
-              : '模拟执行也会共享所选画面，确认前不会发送。'
+          mode === 'drive'
+            ? '前台执行会使用真实键鼠，请勿切换窗口。连按两次 Esc 停止。'
+            : mode === 'background'
+              ? '后台执行会修改应用。浏览器快捷键请用前台执行。'
+              : '仅预览会共享画面，不会操作桌面。要实际操作请选择前台执行。'
         }}
       </div>
     </div>
@@ -418,13 +451,13 @@ function send(e: KeyboardEvent) {
         </button>
         <p v-if="!targets.length">未找到可用应用，请打开目标窗口后刷新。</p>
       </div>
-      <button class="nav screen" @click="choose()"><Monitor />整个主显示器 <small>仅模拟执行</small></button>
+      <button class="nav screen" @click="choose()"><Monitor />整个主显示器 <small>仅预览</small></button>
     </section>
   </div>
   <div class="veil" v-if="dialog">
     <section class="modal" role="alertdialog" aria-modal="true" aria-label="任务确认">
       <header>
-        <h2>{{ dialog.share ? '确认共享范围' : '允许这次操作？' }}</h2>
+        <h2>{{ dialog.share ? '确认' + modes[mode] + '与共享范围' : '允许这次操作？' }}</h2>
         <LockKeyhole />
       </header>
       <p class="summary">{{ dialog.text }}</p>
@@ -433,7 +466,7 @@ function send(e: KeyboardEvent) {
         <button class="outline" @click="stop">停止任务</button
         ><button class="outline" @click="answer(false)">拒绝</button
         ><button class="primary" :disabled="!seconds" @click="answer(true)">
-          {{ dialog.share ? '同意并开始' : '仅允许这次' }}
+          {{ dialog.share ? (mode === 'dry-run' ? '开始预览' : '同意并执行') : '仅允许这次' }}
         </button>
       </footer>
     </section>
@@ -448,7 +481,9 @@ function send(e: KeyboardEvent) {
       <p>离线演示使用内置样例，不需要密钥，也不读取屏幕。使用真实任务时，先配置模型并测试连接。</p>
       <h3>选择应用与模式</h3>
       <p>
-        模拟执行只展示计划。后台执行可在指定应用中点击或输入，部分窗口和组合键暂不支持。每次任务都会重新确认共享范围。
+        仅预览只展示计划。用 Chrome
+        查资料时，请选具体窗口和「前台执行」，确认后保持窗口在前台。后台执行可操作部分控件，不支持 Ctrl+T
+        等组合键。每次任务结束后会回到仅预览。
       </p>
       <h3>悬浮窗与系统托盘</h3>
       <p>

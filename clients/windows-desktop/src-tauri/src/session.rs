@@ -1,10 +1,11 @@
-use crate::settings::Profile;
+use crate::{foreground, settings::Profile};
 use freefall_client_core::{
     Client, ClientConfig,
     backend::Backends,
     fakes, owner,
     privacy::{CaptureScope, TargetBinding},
     protocol::{BrainEvent, Mode},
+    safety::{Decision, InputArbiter},
     session::UserMonitor,
     transport::WsTransport,
 };
@@ -27,7 +28,10 @@ pub struct App {
     name: String,
     title: String,
     #[serde(skip)]
-    binding: TargetBinding,
+    pub(super) binding: TargetBinding,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(super) hwnd: isize,
 }
 
 #[cfg(windows)]
@@ -40,7 +44,7 @@ pub fn apps() -> Vec<App> {
         .filter(|w| w.on_screen() && !w.tool && !winlist::is_shell_window(&w.class))
     {
         let (pid, _) = winlist::owner(w);
-        if pid == std::process::id() || apps.iter().any(|a: &App| a.binding.pid == pid) {
+        if pid == std::process::id() {
             continue;
         }
         let Some(start_time) = start(pid) else { continue };
@@ -56,7 +60,8 @@ pub fn apps() -> Vec<App> {
             continue;
         }
         apps.push(App {
-            id: format!("{pid}-{start_time}"),
+            id: format!("{pid}-{start_time}-{}", w.hwnd),
+            hwnd: w.hwnd,
             name,
             title,
             binding: TargetBinding { pid, start_time },
@@ -74,7 +79,7 @@ pub fn apps() -> Vec<App> {
 pub struct Request {
     pub text: String,
     pub demo: bool,
-    pub background: bool,
+    pub mode: Mode,
     pub target: Option<String>,
 }
 
@@ -119,18 +124,50 @@ impl Drop for Apartment {
     }
 }
 
+impl Request {
+    fn validate(&self, profile: &Profile) -> Result<(), String> {
+        if self.text.trim().is_empty() || self.text.len() > 16000 {
+            return Err("请输入有效的任务内容".into());
+        }
+        if self.demo != (profile.vendor == "fake") || self.demo && (self.mode != Mode::DryRun || self.target.is_some())
+        {
+            return Err("演示只允许模拟桌面和模拟执行".into());
+        }
+        match self.mode {
+            Mode::DryRun => Ok(()),
+            Mode::Drive | Mode::Background if self.target.is_some() => Ok(()),
+            _ => Err("实际执行必须选择具体应用".into()),
+        }
+    }
+}
+
 type Sources = (Backends, Option<UserMonitor>);
 
 #[cfg(windows)]
-fn sources(target: Option<TargetBinding>, background: bool) -> Result<Sources, String> {
+fn sources(target: Option<TargetBinding>, mode: Mode) -> Result<Sources, String> {
     use freefall_windows::win;
-    let backends = win::backends(target, background)?;
+    let backends = win::backends(target, mode == Mode::Background)?;
     let monitor = win::monitor::Monitor::start().map_err(|_| "无法监听紧急停止快捷键，任务未启动")?;
-    Ok((backends, Some(Box::new(move || monitor.drain()))))
+    Ok((
+        backends,
+        Some(Box::new(move || {
+            let mut events = monitor.drain();
+            // A preview never competes for input. Keep Esc and hook loss active.
+            if mode == Mode::DryRun {
+                events.retain(|e| {
+                    matches!(
+                        e.kind,
+                        freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+                    )
+                });
+            }
+            events
+        })),
+    ))
 }
 
 #[cfg(not(windows))]
-fn sources(_: Option<TargetBinding>, _: bool) -> Result<Sources, String> {
+fn sources(_: Option<TargetBinding>, _: Mode) -> Result<Sources, String> {
     Err("仅支持 Windows".into())
 }
 
@@ -140,15 +177,8 @@ pub fn run(
     control: Control,
     emit: impl Fn(Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    if request.text.trim().is_empty() || request.text.len() > 16000 {
-        return Err("请输入有效的任务内容".into());
-    }
-    if request.demo != (profile.vendor == "fake") || request.demo && (request.background || request.target.is_some()) {
-        return Err("演示只允许模拟桌面和模拟执行".into());
-    }
-    if request.background && request.target.is_none() {
-        return Err("后台执行必须指定应用".into());
-    }
+    request.validate(&profile)?;
+    let drive = request.mode == Mode::Drive;
     let note = |text: &str| emit(json!({"kind":"step","text":text}));
     note("正在启动本地服务")?;
     let addr = TcpListener::bind("127.0.0.1:0")
@@ -162,11 +192,7 @@ pub fn run(
     control.check()?;
     let mut cfg = ClientConfig::new(CLIENT_NAME);
     cfg.owner_token = Some(secret);
-    cfg.mode = if request.background {
-        Mode::Background
-    } else {
-        Mode::DryRun
-    };
+    cfg.mode = request.mode;
     let target = request
         .target
         .as_ref()
@@ -179,10 +205,80 @@ pub fn run(
         .transpose()?;
     #[cfg(windows)]
     let _apartment = if request.demo { None } else { Some(Apartment::enter()?) };
-    let (backends, monitor) = if request.demo {
+    let (backends, mut monitor) = if request.demo {
         (fakes::backends(None).0, None)
     } else {
-        sources(target.as_ref().map(|a| a.binding), request.background)?
+        sources(target.as_ref().map(|a| a.binding), request.mode)?
+    };
+    let ask = |id: &str,
+               message: String,
+               seconds: f64,
+               share: bool,
+               expired: &mut dyn FnMut() -> Result<bool, String>|
+     -> Result<bool, String> {
+        let until = Instant::now() + Duration::from_secs_f64(seconds.clamp(0., 30.));
+        emit(json!({"kind":"confirm","id":id,"text":message,"seconds":seconds.clamp(0.,30.),"share":share}))?;
+        let allow = loop {
+            control.check()?;
+            if Instant::now() >= until || expired()? {
+                break false;
+            }
+            match control.replies.recv_timeout(Duration::from_millis(50)) {
+                Ok((reply, answer)) if reply == id => break answer && Instant::now() < until,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+                _ => {}
+            }
+        };
+        emit(json!({"kind":"dismiss"}))?;
+        control.check()?;
+        Ok(allow && !expired()?)
+    };
+    if !request.demo {
+        let scope = target
+            .as_ref()
+            .map(|a| {
+                format!(
+                    "{}（进程 {}，所选窗口「{}」）在目标显示器上的所有可见窗口及控件文本",
+                    a.name, a.binding.pid, a.title
+                )
+            })
+            .unwrap_or_else(|| "整个主显示器上的画面".into());
+        let action = match request.mode {
+            Mode::Drive => {
+                "前台执行会激活所选窗口并实际使用鼠标、键盘和快捷键。请暂时不要操作电脑，连按两次 Esc 可停止。"
+            }
+            Mode::Background => "后台执行会实际操作应用，不支持 Ctrl 等组合快捷键。",
+            _ => "仅预览步骤，不向应用发送任何点击或按键。",
+        };
+        let message = format!(
+            "{action}将任务内容和{scope}交给 {}（{}）。任务结束即停止共享。",
+            profile.spec(),
+            profile.url
+        );
+        let mut arbiter = InputArbiter::new();
+        if !ask(&owner::random_hex()?, message, 30., true, &mut || {
+            if let Some(read) = monitor.as_mut()
+                && read()
+                    .into_iter()
+                    .any(|e| arbiter.observe(e, false) == Decision::KillAll)
+            {
+                return Err("已停止".into());
+            }
+            Ok(false)
+        })? {
+            return Err("已取消共享，未发送画面".into());
+        }
+    }
+    // The server requires consent in session.create. Do not connect or grant
+    // drive until the local prompt for this exact task has been accepted.
+    let foreground = if drive {
+        let window = foreground::Target::from_app(target.as_ref().ok_or("未选择目标应用")?);
+        window.activate()?;
+        cfg.drive_consent = true;
+        note("目标窗口已激活，前台执行中")?;
+        Some(window)
+    } else {
+        None
     };
     if let Some(app) = &target {
         let display = freefall_client_core::privacy::private_display(
@@ -202,6 +298,9 @@ pub fn run(
     if let Some(monitor) = monitor {
         client.set_user_monitor(monitor);
     }
+    if let Some(window) = foreground {
+        client.set_input_guard(move |line| window.check(line));
+    }
     client.enable_dialogs(control.cancel.clone());
     let info = client.start(Duration::from_secs(5))?;
     if info.provider.as_deref() != Some(&profile.spec())
@@ -218,50 +317,10 @@ pub fn run(
         }
         control.check()
     };
-    let ask =
-        |c: &mut Client<WsTransport>, id: &str, message: String, seconds: f64, share: bool| -> Result<bool, String> {
-            let until = Instant::now() + Duration::from_secs_f64(seconds.clamp(0., 30.));
-            emit(json!({"kind":"confirm","id":id,"text":message,"seconds":seconds.clamp(0.,30.),"share":share}))?;
-            let allow = loop {
-                poll(c)?;
-                if Instant::now() >= until || c.dialog_expired() {
-                    break false;
-                }
-                match control.replies.recv_timeout(Duration::from_millis(50)) {
-                    Ok((reply, answer)) if reply == id => break answer && Instant::now() < until,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
-                    _ => {}
-                }
-            };
-            emit(json!({"kind":"dismiss"}))?;
-            poll(c)?;
-            Ok(allow)
-        };
-    if !request.demo {
-        let scope = target
-            .as_ref()
-            .map(|a| {
-                format!(
-                    "{}（进程 {}）在所选显示器上的所有可见窗口及控件文本",
-                    a.name, a.binding.pid
-                )
-            })
-            .unwrap_or_else(|| "整个主显示器上的画面".into());
-        let action = if request.background {
-            "允许对该应用执行实际操作。"
-        } else {
-            "只模拟，不点击或输入。"
-        };
-        let message = format!(
-            "将任务内容和{scope}交给 {}（{}）。{action}任务结束即停止共享。",
-            profile.spec(),
-            profile.url
-        );
-        if !ask(&mut client, &owner::random_hex()?, message, 30., true)? {
-            return Err("已取消共享，未发送画面".into());
-        }
-    }
     poll(&mut client)?;
+    if let Some(window) = foreground {
+        window.verify()?;
+    }
     if !client.capture_once()? {
         return Err("无法捕获目标，请确保应用窗口可见。".into());
     }
@@ -279,7 +338,6 @@ pub fn run(
     while start.elapsed() < Duration::from_secs(180) {
         poll(&mut client)?;
         let event = client.pump(Duration::from_millis(75))?;
-        poll(&mut client)?;
         if let Some(BrainEvent::Commands(ref cmds)) = event {
             for cmd in &cmds.cmds {
                 lines.insert(cmd.cmd_id.clone(), cmd.line.clone());
@@ -287,12 +345,32 @@ pub fn run(
         }
         for result in client.results.drain(..) {
             let action = lines.remove(&result.cmd_id).unwrap_or(result.cmd_id);
-            emit(json!({"kind":"action","text":action,"ok":result.ok,"error":result.error}))?;
+            let via = result.observed.as_ref().and_then(|v| v["via"].as_str());
+            let error = result.error.as_deref().map(explain);
+            emit(json!({"kind":"action","text":action,"ok":result.ok,"error":error,"via":via}))?;
+            if drive && let Some(why) = error {
+                return Err(format!("前台执行已停止：{why}"));
+            }
         }
+        poll(&mut client)?;
         match event {
             Some(BrainEvent::ConfirmRequest(r)) => {
-                let yes = ask(&mut client, &r.confirm_id, r.summary, r.countdown_s, false)?;
+                let yes = ask(&r.confirm_id, r.summary, r.countdown_s, false, &mut || {
+                    poll(&mut client)?;
+                    Ok(client.dialog_expired())
+                })?;
+                if let Some(window) = foreground {
+                    if !yes {
+                        client.reply_dialog(&r.confirm_id, false)?;
+                        return Err("已拒绝该操作，前台执行已停止".into());
+                    }
+                    window.activate()?;
+                    poll(&mut client)?;
+                }
                 let approved = client.reply_dialog(&r.confirm_id, yes)?;
+                if drive && !approved {
+                    return Err("确认已超时，前台执行已停止".into());
+                }
                 note(if approved {
                     "已允许本次操作"
                 } else {
@@ -329,4 +407,96 @@ pub fn run(
         }
     }
     Err("任务超过三分钟，已停止".into())
+}
+
+fn explain(error: &str) -> &str {
+    if error.contains("shortcuts with modifiers") {
+        "后台不支持组合键，请改用前台执行"
+    } else if error.contains("off_target_window") {
+        "目标窗口未在前台或被遮挡，请检查目标窗口"
+    } else if error.contains("interrupted by the user") {
+        "检测到用户接管，已中断操作"
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_foreground_for_demo_or_screen() {
+        let request = Request {
+            text: "test".into(),
+            mode: Mode::Drive,
+            demo: true,
+            target: Some("app".into()),
+        };
+        assert!(request.validate(&Profile::demo()).is_err());
+        let mut real = Profile::demo();
+        real.vendor = "openai".into();
+        let mut request = Request { demo: false, ..request };
+        assert!(request.validate(&real).is_ok());
+        request.target = None;
+        assert!(request.validate(&real).is_err());
+        request.mode = Mode::Background;
+        assert!(request.validate(&real).is_err());
+        request.mode = Mode::DryRun;
+        assert!(request.validate(&real).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the isolated Chrome runner and bundled Python"]
+    fn chrome_submits_chinese_query() {
+        use std::sync::{Mutex, mpsc::channel};
+        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+        let pid = std::env::var("FREEFALL_TEST_CHROME_PID")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let base = std::env::var("FREEFALL_TEST_PLANNER").unwrap();
+        let port = base.strip_prefix("http://127.0.0.1:").unwrap().parse::<u16>().unwrap();
+        let target = apps()
+            .into_iter()
+            .find(|a| {
+                a.binding.pid == pid
+                    && a.name.eq_ignore_ascii_case("chrome.exe")
+                    && a.title.contains("Freefall browser test")
+            })
+            .expect("isolated Chrome window");
+        let model: Profile = serde_json::from_value(json!({
+            "vendor":"openai-compatible", "url":format!("http://127.0.0.1:{port}/v1"), "model":"browser-test"
+        }))
+        .unwrap();
+        let request = Request {
+            text: "Open the browser test in a new tab and enter the Chinese query".into(),
+            mode: Mode::Drive,
+            demo: false,
+            target: Some(target.id),
+        };
+        let (tx, replies) = channel();
+        let count = Mutex::new(0);
+        run(
+            model,
+            request,
+            Control {
+                cancel: Default::default(),
+                replies,
+            },
+            |event| {
+                println!("Chrome fixture: {event}");
+                if event["kind"] == "confirm" {
+                    tx.send((event["id"].as_str().unwrap().to_owned(), true)).unwrap();
+                }
+                if event["kind"] == "action" && event["via"] == "hid-events" && event["ok"] == true {
+                    *count.lock().unwrap() += 1;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count.into_inner().unwrap(), 3);
+    }
 }

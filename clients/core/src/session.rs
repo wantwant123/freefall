@@ -84,6 +84,7 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+type InputGuard = Box<dyn Fn(&Line) -> Result<(), String>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -144,6 +145,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    input_guard: Option<InputGuard>,
     cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pending: Option<(String, Instant)>,
     /// Local-only notes (never sent to the brain or a model).
@@ -177,6 +179,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            input_guard: None,
             cancelled: None,
             pending: None,
             log: Vec::new(),
@@ -473,6 +476,12 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Extra application-specific restrictions checked before each input,
+    /// including accessibility actions, even inside a single command batch.
+    pub fn set_input_guard(&mut self, guard: impl Fn(&Line) -> Result<(), String> + 'static) {
+        self.input_guard = Some(Box::new(guard));
+    }
+
     /// The desktop event loop keeps polling for user stops while a dialog is open.
     /// Headless clients retain their immediate policy.
     pub fn enable_dialogs(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -526,8 +535,14 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            let failed = !result.ok && self.input_guard.is_some();
             self.finished.push(result);
             self.queue.pop_front();
+            if failed {
+                // Never carry on typing after a prerequisite shortcut or focus check failed.
+                self.stop()?;
+                break;
+            }
         }
         self.send_results()
     }
@@ -572,6 +587,9 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if let Some(guard) = &self.input_guard {
+            guard(&line)?;
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }

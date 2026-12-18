@@ -1042,3 +1042,21 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn lost_window_blocks_the_rest_of_a_desktop_batch() {
+    let (mut client, mut brain, handles) = drive_session();
+    client.set_input_guard(|_| Err("lost window".to_string()));
+    brain.say(
+        "computer.commands",
+        json!({"cmds":[
+            cmd("1","press ctrl+t"),cmd("2","type \"成都今天天气\""),cmd("3","press return")
+        ]}),
+    );
+    client.pump(T).unwrap();
+    assert!(client.stopped());
+    assert!(handles.posted.borrow().is_empty());
+    assert_eq!(client.results.len(), 3);
+    assert_eq!(client.results[0].error.as_deref(), Some("lost window"));
+    assert!(client.results.iter().all(|result| !result.ok));
+}

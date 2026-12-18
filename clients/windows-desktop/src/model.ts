@@ -9,15 +9,32 @@ export const services: Record<string, [string, string, string]> = {
   deepseek: ['DeepSeek', 'https://api.deepseek.com', 'deepseek-flash'],
   ollama: ['Ollama · 本地', 'http://localhost:11434/v1', 'qwen3-vl:4b-instruct'],
 }
-export type Progress = { kind: 'step' | 'say' | 'action'; text: string; ok?: boolean; error?: string }
+export const modes = { 'dry-run': '仅预览', drive: '前台执行', background: '后台执行' } as const
+export type Mode = keyof typeof modes
+export type Progress = {
+  kind: 'step' | 'say' | 'action'
+  text: string
+  ok?: boolean
+  error?: string
+  via?: string
+}
 export type Confirm = { kind: 'confirm'; id: string; text: string; seconds: number; share: boolean }
 export type Event = Progress | Confirm | { kind: 'dismiss' }
 export type Task = {
   text: string
   scope: string
   demo: boolean
-  background: boolean
+  mode: Mode
+  target?: Target
   steps: Progress[]
   result: string
   failed: boolean
+}
+
+export function delivery(s: Progress) {
+  if (s.kind !== 'action' || !s.ok) return ''
+  if (s.via === 'hid-events') return '已发送键鼠输入'
+  if (s.via === 'pid-events') return '已投递后台消息'
+  if (s.via?.startsWith('ax-')) return '已调用控件'
+  return ''
 }

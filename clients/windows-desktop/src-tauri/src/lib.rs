@@ -1,3 +1,4 @@
+mod foreground;
 mod session;
 mod settings;
 mod shell;
@@ -165,7 +166,7 @@ pub fn smoke() -> Result<(), String> {
     let req = Request {
         text: "demo".into(),
         demo: true,
-        background: false,
+        mode: freefall_client_core::protocol::Mode::DryRun,
         target: None,
     };
     let mut seen = Vec::new();

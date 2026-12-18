@@ -796,3 +796,20 @@ p.summary {
     min-height: 34px;
   }
 }
+
+.planned,
+.delivered {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 500;
+  margin-right: 9px;
+}
+.planned {
+  color: #70511c;
+  background: #fcf2dd;
+  border-radius: 5px;
+  padding: 0 6px;
+}
+.delivered {
+  color: #24674f;
+}
