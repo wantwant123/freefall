@@ -206,6 +206,22 @@ small {
   background: #2a9968;
   box-shadow: 0 0 0 4px #dbf1df;
 }
+.paused,
+.line.paused svg {
+  color: #915317;
+}
+.paused i {
+  background: #c47b21;
+  box-shadow: 0 0 0 4px #fff0d7;
+}
+.drive-target {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 13px;
+}
 .workspace {
   width: min(86%, 740px);
   min-height: 0;
@@ -706,6 +722,7 @@ p.summary {
     height: 33px;
     min-height: 33px;
   }
+  .playback,
   .stop {
     min-height: 32px;
     padding: 0 9px;

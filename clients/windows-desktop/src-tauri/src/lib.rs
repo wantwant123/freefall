@@ -2,6 +2,7 @@ mod foreground;
 mod session;
 mod settings;
 mod shell;
+mod takeover;
 use shell::Status;
 
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use std::sync::{
 use tauri::{Manager, State, ipc::Channel};
 
 struct Job {
+    pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     reply: Sender<(String, bool)>,
 }
@@ -70,6 +72,13 @@ fn stop(active: State<'_, Active>) {
 }
 
 #[tauri::command]
+fn pause(active: State<'_, Active>) {
+    if let Some(job) = active.lock().unwrap().as_ref() {
+        job.pause.store(true, Ordering::Release);
+    }
+}
+
+#[tauri::command]
 fn answer(active: State<'_, Active>, id: String, allow: bool) {
     if let Some(job) = active.lock().unwrap().as_ref() {
         let _ = job.reply.send((id, allow));
@@ -89,6 +98,7 @@ async fn start(
         settings::load()?.ok_or("请先配置模型")?.resolve(false, false)?
     };
     let (reply, replies) = channel();
+    let manual = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut slot = active.lock().unwrap();
@@ -96,6 +106,7 @@ async fn start(
             return Err("已有任务正在运行".into());
         }
         *slot = Some(Job {
+            pause: manual.clone(),
             cancel: cancel.clone(),
             reply,
         });
@@ -103,14 +114,24 @@ async fn start(
     shell::status(&app, Status::Running);
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        run(p, request, Control { cancel, replies }, |v| {
-            match v["kind"].as_str() {
-                Some("confirm") => shell::status(&handle, Status::Confirm),
-                Some("dismiss") => shell::status(&handle, Status::Running),
-                _ => {}
-            }
-            events.send(v).map_err(|_| "已失去界面连接".into())
-        })
+        run(
+            p,
+            request,
+            Control {
+                cancel,
+                replies,
+                manual,
+            },
+            |v| {
+                match v["kind"].as_str() {
+                    Some("confirm") => shell::status(&handle, Status::Confirm),
+                    Some("paused") => shell::status(&handle, Status::Paused),
+                    Some("dismiss" | "resumed") => shell::status(&handle, Status::Running),
+                    _ => {}
+                }
+                events.send(v).map_err(|_| "已失去界面连接".into())
+            },
+        )
     })
     .await;
     *active.lock().unwrap() = None;
@@ -156,6 +177,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             check_model,
             start,
             stop,
+            pause,
             answer
         ])
 }
@@ -175,6 +197,7 @@ pub fn smoke() -> Result<(), String> {
         Profile::demo(),
         req,
         Control {
+            manual: Default::default(),
             cancel: Default::default(),
             replies,
         },

@@ -14,6 +14,28 @@ QUERY = "成都今天天气"
 ready = threading.Event()
 received = threading.Event()
 planned = threading.Event()
+takeover = threading.Event()
+resumed = threading.Event()
+visits = []
+
+
+def move_during_page_load():
+    import ctypes
+    from ctypes.wintypes import POINT
+
+    user = ctypes.windll.user32
+    # Untagged movement in the isolated desktop. Several packets of jitter
+    # used to kill the task. Only the final deliberate move should pause it.
+    time.sleep(0.15)
+    for dx in [1, -1] * 5:
+        user.mouse_event(0x2001, dx, 0, 0, 0)
+        time.sleep(0.015)
+    time.sleep(0.4)
+    pt = POINT()
+    if user.GetCursorPos(ctypes.byref(pt)):
+        takeover.set()
+        user.mouse_event(0x2001, 140 if pt.x < 200 else -140, 0, 0, 0)
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -29,7 +51,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/start":
             ready.set()
         if url.path == "/result" and parse_qs(url.query).get("q") == [QUERY]:
-            received.set()
+            visits.append(self.path)
+            if not received.is_set():
+                received.set()
+                threading.Thread(target=move_during_page_load, daemon=True).start()
         self.reply(b"<title>Freefall browser test</title><h1>Local browser test</h1>")
 
     def do_POST(self):
@@ -37,8 +62,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions" or data["model"] != "browser-test":
             return self.send_error(404)
         answer = 'done "finished"\n'
-        if not planned.is_set():
-            if "image_url" not in json.dumps(data["messages"]):
+        messages = json.dumps(data["messages"], ensure_ascii=False)
+        if "[继续上次任务]" in messages:
+            if not takeover.is_set() or "image_url" not in messages or "press return" not in messages:
+                return self.send_error(400)
+            resumed.set()
+        elif not planned.is_set():
+            if "image_url" not in messages:
                 return self.send_error(400)
             planned.set()
             answer = (
@@ -72,7 +102,9 @@ if __name__ == "__main__":
             ], env=dict(os.environ, FREEFALL_TEST_CHROME_PID=str(proc.pid), FREEFALL_TEST_PLANNER=base), check=True, timeout=240)
             if not received.wait(5):
                 raise RuntimeError("No matching navigation from Chrome")
-            print("Chrome submitted the expected Chinese query to the loopback test page")
+            if not resumed.is_set() or len(visits) != 1:
+                raise RuntimeError("Expected one submission and a fresh plan after resuming")
+            print("Chrome submitted once, ignored jitter, paused and resumed with a fresh frame")
         finally:
             if proc.poll() is None:
                 subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=False)

@@ -68,6 +68,50 @@ pub fn counts_as_user_input(e: &UserEvent) -> bool {
         )
 }
 
+/// Windows desktop Drive only. Compare displacement, not packet count or
+/// path length. A click or an agent move starts a new reference point.
+pub struct Motion {
+    anchor: (i32, i32),
+}
+
+impl Motion {
+    pub fn new(x: i32, y: i32) -> Self {
+        Self { anchor: (x, y) }
+    }
+
+    pub fn significant(&mut self, event: UserEvent, x: i32, y: i32) -> bool {
+        if event.kind != UserEventKind::MouseMove || event.tag == freefall_client_core::safety::EVENT_TAG {
+            self.anchor = (x, y);
+            return false;
+        }
+        let dx = x.abs_diff(self.anchor.0);
+        let dy = y.abs_diff(self.anchor.1);
+        const LIMIT: u32 = 36;
+        if dx >= LIMIT || dy >= LIMIT || dx * dx + dy * dy >= LIMIT * LIMIT {
+            self.anchor = (x, y);
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn drive_ignores_jitter_but_detects_displacement() {
+    let mut filter = Motion::new(-100, 20);
+    let moved = mouse(WM_MOUSEMOVE, 0, 0.).unwrap();
+    for _ in 0..100 {
+        assert!(!filter.significant(moved, -90, 30));
+        assert!(!filter.significant(moved, -104, 16));
+    }
+    assert!(filter.significant(moved, -73, 47));
+    let own = mouse(WM_MOUSEMOVE, freefall_client_core::safety::EVENT_TAG as usize, 1.).unwrap();
+    assert!(!filter.significant(own, 300, 20));
+    assert!(!filter.significant(moved, 301, 20));
+    assert!(filter.significant(moved, 336, 20));
+    assert!(!filter.significant(mouse(WM_LBUTTONDOWN, 0, 2.).unwrap(), 0, 0));
+    assert!(!filter.significant(moved, 1, 2));
+}
+
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
 pub fn keyboard(wparam: u32, vk: u32, extra: usize, t: f64) -> Option<UserEvent> {
     let kind = match wparam {

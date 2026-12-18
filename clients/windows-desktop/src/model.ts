@@ -19,7 +19,8 @@ export type Progress = {
   via?: string
 }
 export type Confirm = { kind: 'confirm'; id: string; text: string; seconds: number; share: boolean }
-export type Event = Progress | Confirm | { kind: 'dismiss' }
+export type Paused = { kind: 'paused'; id: string; text: string }
+export type Event = Progress | Confirm | Paused | { kind: 'dismiss' } | { kind: 'resumed' }
 export type Task = {
   text: string
   scope: string

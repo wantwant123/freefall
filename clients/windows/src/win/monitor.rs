@@ -3,6 +3,7 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -13,8 +14,8 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
 use crate::hooks::{self, Pumped};
@@ -67,11 +68,29 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+thread_local! {
+    static MOTION: RefCell<Option<hooks::Motion>> = const { RefCell::new(None) };
+}
+
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        if let Some(e) = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()) {
+            MOTION.with_borrow_mut(|motion| {
+                if let Some(filter) = motion {
+                    let moved = filter.significant(e, m.pt.x, m.pt.y);
+                    if e.kind == freefall_client_core::safety::UserEventKind::MouseMove {
+                        if !moved {
+                            return;
+                        }
+                        // Interrupt even a long Unicode line between characters.
+                        USER_INPUT.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                forward(Some(e));
+            });
+        }
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -85,6 +104,15 @@ pub struct Monitor {
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        Self::install(false)
+    }
+
+    /// Only the desktop client consumes significant moves individually.
+    pub fn start_for_drive() -> Result<Monitor, String> {
+        Self::install(true)
+    }
+
+    fn install(filter_moves: bool) -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
@@ -96,6 +124,14 @@ impl Monitor {
                 // SAFETY: hooks are installed and removed on this thread, which
                 // runs the message loop they need.
                 unsafe {
+                    if filter_moves {
+                        let mut pt = windows::Win32::Foundation::POINT::default();
+                        if GetCursorPos(&mut pt).is_err() {
+                            let _ = ready_tx.send(Err("monitor: cannot read cursor".into()));
+                            return;
+                        }
+                        MOTION.set(Some(hooks::Motion::new(pt.x, pt.y)));
+                    }
                     let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                     let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
                     let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);

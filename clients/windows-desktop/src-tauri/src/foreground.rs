@@ -20,9 +20,9 @@ impl Target {
         }
     }
 
-    pub fn check(self, line: &Line) -> Result<(), String> {
-        self.verify()?;
-        allowed(line)
+    #[cfg(not(windows))]
+    pub fn bound(self) -> bool {
+        false
     }
 
     #[cfg(not(windows))]
@@ -38,7 +38,7 @@ impl Target {
 
 // No persistent key holds or system/window switching shortcuts. Keep ordinary
 // in-app commands like Ctrl+T, Ctrl+L and Ctrl+A available in foreground.
-fn allowed(line: &Line) -> Result<(), String> {
+pub fn allowed(line: &Line) -> Result<(), String> {
     match line {
         Line::Hold { .. } => Err("前台执行不支持持续按键".into()),
         Line::Press { keys }
@@ -75,7 +75,7 @@ mod windows {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
     impl Target {
-        fn bound(self) -> bool {
+        pub fn bound(self) -> bool {
             probe::pid_of(probe::hwnd(self.hwnd)) == self.binding.pid
                 && probe::start_time(self.binding.pid) == Some(self.binding.start_time)
         }

@@ -10,6 +10,7 @@ import {
   Plus,
   Settings2,
   Play,
+  Pause,
   MessageSquare,
   ChevronDown,
   ArrowUp,
@@ -37,6 +38,7 @@ import {
   modes,
   type Mode,
   type Confirm,
+  type Paused,
   type Event,
   type Profile,
   type Target,
@@ -57,6 +59,8 @@ const targets = ref<Target[]>([]),
 const scope = computed(() => selected.value?.name ?? (screen.value ? '主显示器' : '选择应用'))
 const busy = ref(false),
   stopping = ref(false),
+  paused = ref<Paused>(),
+  changing = ref(false),
   mode = ref<Mode>('dry-run'),
   notice = ref(''),
   input = ref('')
@@ -149,6 +153,17 @@ async function answer(allow: boolean) {
   clearInterval(timer)
   await invoke('answer', { id, allow })
 }
+async function changeExecution(resume?: Paused) {
+  if (changing.value || stopping.value || paused.value !== resume) return
+  changing.value = true
+  try {
+    if (resume) await invoke('answer', { id: resume.id, allow: true })
+    else await invoke('pause')
+  } catch (e) {
+    notice.value = String(e)
+    changing.value = false
+  }
+}
 async function stop() {
   stopping.value = true
   try {
@@ -205,7 +220,11 @@ async function run(demo = false) {
   const events = new Channel<Event>()
   events.onmessage = (e) => {
     if (!busy.value || task.value !== entry) return
-    if (e.kind === 'confirm') {
+    if (e.kind === 'paused' || e.kind === 'resumed') {
+      changing.value = false
+      paused.value = e.kind === 'paused' ? e : undefined
+      scroll()
+    } else if (e.kind === 'confirm') {
       dialog.value = e
       seconds.value = Math.ceil(e.seconds)
       clearInterval(timer)
@@ -244,6 +263,8 @@ async function run(demo = false) {
     entry.failed = true
   } finally {
     busy.value = false
+    changing.value = false
+    paused.value = undefined
     dialog.value = undefined
     clearInterval(timer)
     mode.value = 'dry-run'
@@ -301,8 +322,18 @@ function send(e: KeyboardEvent) {
         <Layers /><span>{{ current?.model || '连接模型' }}</span
         ><ChevronDown />
       </button>
-      <div class="status" :class="{ running: busy }">
-        <i />{{ !native ? '界面预览' : busy ? (dialog ? '等待确认' : '任务运行中') : '未共享屏幕' }}
+      <div class="status" :class="{ running: busy, paused: !!paused }">
+        <i />{{
+          !native
+            ? '界面预览'
+            : paused
+              ? '已暂停共享'
+              : busy
+                ? dialog
+                  ? '等待确认'
+                  : '任务运行中'
+                : '未共享屏幕'
+        }}
       </div>
       <div class="window-tools">
         <button class="float-mode" @click="windowAction('float')" title="切换到置顶悬浮窗">
@@ -365,7 +396,10 @@ function send(e: KeyboardEvent) {
             }}<small v-if="s.error"> · {{ s.error }}</small></span
           >
         </div>
-        <div class="line" v-if="busy">
+        <div class="line paused" role="status" v-if="paused && !stopping">
+          <Pause />{{ changing ? '正在恢复原窗口…' : '已暂停 · ' + paused.text }}
+        </div>
+        <div class="line" v-else-if="busy">
           <LoaderCircle class="spin" />{{ stopping ? '正在停止' : dialog ? '等待你的确认' : '处理中…' }}
         </div>
         <div v-else class="line result" :class="{ error: task.failed }">
@@ -392,7 +426,26 @@ function send(e: KeyboardEvent) {
           @keydown="send"
         />
         <div class="between">
-          <div class="inline">
+          <template v-if="busy && task?.mode === 'drive'">
+            <button
+              v-if="paused"
+              class="primary playback"
+              :disabled="changing || stopping"
+              @click="changeExecution(paused)"
+            >
+              <Play />继续
+            </button>
+            <span class="drive-target" :title="task.target?.title">{{ task.scope }} · 前台执行</span>
+            <button
+              v-if="!paused"
+              class="outline playback"
+              :disabled="changing || stopping || !!dialog"
+              @click="changeExecution()"
+            >
+              <Pause />暂停
+            </button>
+          </template>
+          <div v-else class="inline">
             <button class="chip" :disabled="busy" @click="refresh">
               <Monitor /><span>{{ scope }}</span
               ><ChevronDown />
@@ -424,7 +477,9 @@ function send(e: KeyboardEvent) {
       <div class="footnote">
         {{
           mode === 'drive'
-            ? '前台执行会使用真实键鼠，请勿切换窗口。连按两次 Esc 停止。'
+            ? paused
+              ? '继续后将激活原窗口，重新读取画面并规划剩余步骤。'
+              : '轻微移动不影响执行，接管会暂停。连按两次 Esc 停止。'
             : mode === 'background'
               ? '后台执行会修改应用。浏览器快捷键请用前台执行。'
               : '仅预览会共享画面，不会操作桌面。要实际操作请选择前台执行。'
@@ -484,6 +539,12 @@ function send(e: KeyboardEvent) {
         仅预览只展示计划。用 Chrome
         查资料时，请选具体窗口和「前台执行」，确认后保持窗口在前台。后台执行可操作部分控件，不支持 Ctrl+T
         等组合键。每次任务结束后会回到仅预览。
+      </p>
+      <h3>暂停与继续</h3>
+      <p>
+        前台执行时，鼠标位移达到 36
+        像素、点击、滚动、按键或切换窗口都会暂停。暂停时不再采集新画面或发送输入。点「继续」会重新读取原窗口，规划剩余步骤。已执行的操作不会撤销，请先核对提交结果。连按两次
+        Esc 可停止。
       </p>
       <h3>悬浮窗与系统托盘</h3>
       <p>

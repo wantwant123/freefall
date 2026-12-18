@@ -1,6 +1,6 @@
 {
   "productName": "Freefall Desktop",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "identifier": "com.wantwant123.freefall.desktop",
   "build": {
     "beforeBuildCommand": "npm run build",

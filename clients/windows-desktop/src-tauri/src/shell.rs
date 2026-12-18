@@ -203,6 +203,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
 pub enum Status {
     Idle,
     Running,
+    Paused,
     Confirm,
 }
 
@@ -211,6 +212,7 @@ pub fn status(app: &AppHandle, status: Status) {
     let _ = app.run_on_main_thread(move || {
         let text = match status {
             Status::Idle => "Freefall · 空闲",
+            Status::Paused => "Freefall · 已暂停，打开窗口继续",
             Status::Running => "Freefall · 任务运行中",
             Status::Confirm => "Freefall · 等待确认",
         };
