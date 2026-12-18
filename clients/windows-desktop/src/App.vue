@@ -76,7 +76,11 @@ const examples = [
   { icon: ListChecks, title: '梳理重点', text: '总结当前应用里显示的内容，列出三个关键点。' },
   { icon: FilePenLine, title: '填写内容', text: '在选定应用的输入框中填写“会议时间待确认”，不要发送。' },
 ]
+function revealPause() {
+  if (paused.value) scroll()
+}
 onMounted(async () => {
+  window.addEventListener('resize', revealPause)
   if (native)
     try {
       current.value = await invoke<Profile>('profile')
@@ -84,7 +88,10 @@ onMounted(async () => {
       notice.value = String(e)
     }
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  window.removeEventListener('resize', revealPause)
+  clearInterval(timer)
+})
 const overlay = computed(() => !!(dialog.value || settings.value || picker.value || help.value))
 async function windowAction(action: 'main' | 'float' | 'hide' | 'drag') {
   if (!native) {

@@ -206,8 +206,8 @@ small {
   background: #2a9968;
   box-shadow: 0 0 0 4px #dbf1df;
 }
-.paused,
-.line.paused svg {
+.status.paused,
+.line.paused {
   color: #915317;
 }
 .paused i {

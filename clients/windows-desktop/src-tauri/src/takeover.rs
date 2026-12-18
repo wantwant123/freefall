@@ -64,7 +64,7 @@ impl Watch {
             return Err("已停止".into());
         }
         if self.manual.swap(false, Ordering::AcqRel) && armed {
-            self.pause("已手动暂停");
+            self.pause("手动接管");
         }
         if armed && let Some(reason) = self.reason.get() {
             return Err(reason.into());
@@ -83,7 +83,7 @@ mod tests {
     fn manual_pause_stays_latched_until_resumed() {
         let watch = Watch::new(Box::new(Vec::new), Default::default(), Default::default());
         watch.manual.store(true, Ordering::Release);
-        assert_eq!(watch.poll(true).unwrap_err(), "已手动暂停");
+        assert_eq!(watch.poll(true).unwrap_err(), "手动接管");
         assert!(watch.poll(true).is_err());
         watch.poll(false).unwrap();
         watch.reason.set(None);
